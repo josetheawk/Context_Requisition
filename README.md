@@ -2,7 +2,7 @@
 
 A chat kept as state, not history.
 
-First posted: <link to the owner's post>
+First posted: https://x.com/awkandtea/status/2133118420442861838
 
 Status: early draft. Tested only against a scripted fake model; not yet measured on a real one.
 
