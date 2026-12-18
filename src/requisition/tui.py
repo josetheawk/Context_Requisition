@@ -29,119 +29,20 @@ try:
     from textual.binding import Binding
     from textual.containers import Horizontal, Vertical, VerticalScroll
     from textual.screen import ModalScreen
-    from textual.widgets import Collapsible, Footer, Header, Markdown, OptionList, Static, TextArea
+    from textual.widgets import Collapsible, Footer, Header, Input, Markdown, OptionList, Static, TextArea
     from textual.widgets.option_list import Option
 except ImportError:
     raise SystemExit("The terminal chat needs Textual: pip install 'context-requisition[tui]'")
 
-from . import MERGE, Conversation, Decision, OllamaBackend, OpenAICompatBackend, Road, Turn
-from .backends.base import Backend
-from .meter import Meter, Stopped, chars
-from .sandbox import Sandbox, Write
-
-SYSTEM = """You are a helpful assistant in a chat in the user's terminal.
-
-You can create or replace files in the user's working folder. To write a file, put its complete content in a \
-fenced block whose info string is file: and the path relative to that folder, like this:
-
-```file:notes/plan.md
-# Plan
-- first step
-```
-
-Rules for files: a relative path inside the folder; always the whole file, never a part or a diff; one block per \
-file. If the file itself holds ``` lines, open and close its block with ```` instead. Text outside such blocks is \
-shown to the user as usual. You cannot run code or commands, and nothing you write is run."""
+from . import MERGE, Decision, OllamaBackend, OpenAICompatBackend, Turn
+from .jail import run
+from .meter import Stopped, chars
+from .sandbox import runs
+from .session import Side, computer_message, make_side, minutes_since, summary_text, system_prompt
 
 ROAD_LABELS = ("the request", "its answer", "your message, merged in")   # a merge's road, in this order
 CACHE_NOTE = ("Both sides take turns on one model, so each pushes the other's cached prefix out and both pay full "
               "prompt processing: compare tokens, not seconds.")
-SUMMARY_ROWS = [("messages typed", "messages_typed"), ("messages in the final context", "messages_in_context"),
-                ("turns merged away", "turns_merged_away"), ("peak context, tokens", "peak_context_tokens"),
-                ("peak context, % of --ctx", "peak_context_percent"), ("tokens processed", "tokens_processed"),
-                ("side calls", "side_calls"), ("seconds", "seconds"),
-                ("out of context at message", "out_of_context_at_message")]
-
-
-class Side:
-    """One chat and what is known about it: its conversation, folder, meter, merges, files, and whether it ran out
-    of context."""
-
-    def __init__(self, name: str, conv: Conversation, sandbox: Sandbox, meter: Meter, ctx: int, reserve: int):
-        self.name, self.conv, self.sandbox, self.meter = name, conv, sandbox, meter
-        self.ctx = ctx                    # the context window, in tokens
-        self.reserve = reserve            # room kept for the answer
-        self.typed = 0                    # messages this side was sent and answered
-        self.merges: list[tuple[str, list[Turn]]] = []   # (merged request id, the turns it took out)
-        self.writes: list[Write] = []     # every file write, rejected ones included
-        self.started: float | None = None   # when its model call began; None when it is not thinking
-        self.waiting = False              # its turn comes after the other side's
-        self.out_at: int | None = None    # the message it ran out of context at
-        self.step = "thinking…"           # what the model is doing now
-        self.thinking = ""                # the answer being streamed: the reasoning (never put in the chat) ...
-        self.answer = ""                  # ... and the answer; both written by the worker thread
-        meter.on_step, meter.on_stream = self._step, self._stream
-
-    def _step(self, name: str) -> None:
-        self.step = name
-        if name == "answering…":
-            self.thinking = self.answer = ""
-
-    def _stream(self, kind: str, piece: str) -> None:
-        if kind == "thinking":
-            self.thinking += piece
-        else:
-            self.answer += piece
-
-    def fits(self, text: str) -> bool:
-        """Whether the next call fits in the window. Checked here, before sending, because a server sent too much
-        drops the oldest messages without saying so. The chat as it now stands plus the new message, at the server's
-        own tokens per character from the last answer, plus room for the answer."""
-        size = (chars(self.conv.messages()) + len(text)) * self.meter.per_char
-        return size + self.reserve <= self.ctx
-
-    def on_road(self) -> int:
-        return sum(len(turns) for _, turns in self.merges)
-
-    def tracker(self) -> str:
-        """One line: context used now, then messages, then tokens processed and side calls, then seconds."""
-        m, est = self.meter, "~" if self.meter.estimated else ""
-        full = min(1.0, m.context / self.ctx)
-        bar = "█" * round(10 * full) + "░" * (10 - round(10 * full))
-        road = f", {self.on_road()} on the road" if self.merges or self.conv.merging else ""
-        out = f"   OUT OF CONTEXT at message {self.out_at}" if self.out_at else ""
-        return (f"{self.name:<5}{bar} {m.context / self.ctx:4.0%} {est}{m.context:,} tokens · messages: "
-                f"{self.typed} typed, {len(self.conv.turns)} in context{road} · {est}{m.tokens:,} tokens processed, "
-                f"{m.side_calls} side calls · {m.seconds:.0f} s{out}")
-
-    def summary(self) -> dict:
-        m = self.meter
-        return {"messages_typed": self.typed, "messages_in_context": len(self.conv.turns),
-                "turns_merged_away": self.on_road(), "peak_context_tokens": m.peak,
-                "peak_context_percent": round(100 * m.peak / self.ctx, 1), "tokens_processed": m.tokens,
-                "side_calls": m.side_calls, "seconds": round(m.seconds, 1), "out_of_context_at_message": self.out_at,
-                "token_counts": "estimated (characters / 4)" if m.estimated else "the server's own"}
-
-
-def make_side(name: str, backend: Backend, root: Path, merging: bool, ctx: int, reserve: int,
-              road: Path | None = None) -> Side:
-    """A side with its own folder, and its own road in <folder>/.requisition/road.db unless `road` is given."""
-    road = road or root / ".requisition" / "road.db"
-    road.parent.mkdir(parents=True, exist_ok=True)
-    root.mkdir(parents=True, exist_ok=True)
-    meter = Meter(backend)
-    conv = Conversation(meter, system=SYSTEM, road=Road(str(road)), merging=merging,
-                        conv_id=datetime.now().strftime(f"{name}-%Y%m%d-%H%M%S"))
-    return Side(name, conv, Sandbox(root), meter, ctx, reserve)
-
-
-def summary_text(summary: dict) -> str:
-    names = list(summary["sides"])
-    lines = [" " * 31 + "".join(f"{name:>14}" for name in names)]
-    for label, key in SUMMARY_ROWS:
-        cells = [summary["sides"][name][key] for name in names]
-        lines.append(f"{label:<31}" + "".join(f"{'no' if c is None else format(c, ','):>14}" for c in cells))
-    return "\n".join(lines)
 
 
 class Composer(TextArea):
@@ -165,16 +66,17 @@ class Composer(TextArea):
 class TurnView(Markdown):
     """One message in a chat. `turn` is None for a message still being sent."""
 
-    def __init__(self, turn: Turn | None, text: str = ""):
+    def __init__(self, turn: Turn | None, text: str = "", who: str = "you"):
         mine = turn is None or turn.role == "user"
         super().__init__(turn.content if turn else text, classes="you" if mine else "model")
         self.turn = turn
         if turn is None:
-            self.border_title = "you · sending"
+            self.border_title = f"{who} · sending"
         elif mine:
-            self.border_title = "you · merged request" if turn.merged else "you"
+            self.border_title = f"{who} · merged request" if turn.merged else who
         else:
             self.border_title = "model" if turn.finished else "model · did not finish"
+        self.set_class(who == "the computer", "computer")
 
 
 class TextModal(ModalScreen):
@@ -192,6 +94,24 @@ class TextModal(ModalScreen):
                 area = TextArea(text, read_only=True)
                 area.border_title = title
                 yield area
+
+
+class GoalModal(ModalScreen):
+    """Asks for the goal of auto mode. Enter starts, Escape cancels."""
+
+    BINDINGS = [Binding("escape", "dismiss", "Cancel")]
+
+    def __init__(self, goal: str = ""):
+        super().__init__()
+        self.goal = goal
+
+    def compose(self) -> ComposeResult:
+        field = Input(self.goal, placeholder="The goal, as you would tell a person (Enter starts, Esc cancels)")
+        field.border_title = "Auto mode: each side gets a simulated user working toward this goal"
+        yield field
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value.strip())
 
 
 class LiveView(Vertical):
@@ -214,16 +134,19 @@ class LiveView(Vertical):
 class Pane(Vertical):
     """One side on screen: its status line, its chat, and a panel with the last decision, the road and the files."""
 
-    def __init__(self, side: Side, road: bool):
+    def __init__(self, side: Side, road: bool, notes: list[str] = ()):
         super().__init__(id=f"pane-{side.name}")
         self.side = side
         self.has_road = road
+        self.notes = list(notes)
 
     def compose(self) -> ComposeResult:
         yield Static(classes="status", markup=False)
         with Horizontal():
             yield VerticalScroll(classes="chat")
             with VerticalScroll(classes="panel"):
+                if self.notes:
+                    yield Static("\n".join(self.notes), classes="notes", markup=False)
                 yield Static("Nothing sent yet.", classes="decision", markup=False)
                 if self.has_road:
                     yield OptionList(classes="road")
@@ -237,8 +160,8 @@ class Pane(Vertical):
         self.query_one(".chat").anchor()
         self.show()
 
-    def add_pending(self, text: str) -> None:
-        self.query_one(".chat").mount(TurnView(None, text))
+    def add_pending(self, text: str, who: str = "you") -> None:
+        self.query_one(".chat").mount(TurnView(None, text, who))
 
     def show(self) -> None:
         """Make the chat match the turns (only the tail ever changes, so only the tail is redrawn), then the panel."""
@@ -251,7 +174,7 @@ class Pane(Vertical):
             same += 1
         for view in [*shown[same:], *chat.query(LiveView)]:
             view.remove()
-        chat.mount_all([TurnView(turn) for turn in turns[same:]])
+        chat.mount_all([TurnView(turn, who=self.side.labels.get(turn.id, "you")) for turn in turns[same:]])
         for road in self.query(".road").results(OptionList):
             road.clear_options()         # each merge is listed by the message that was merged in
             road.add_options([Option(f"{n}. {taken[-1].content[:30]}") for n, (_, taken) in
@@ -321,6 +244,7 @@ class ChatApp(App):
     Pane .road { max-height: 10; }
     TurnView { border: round $secondary; padding: 0 1; margin: 0 0 1 0; }
     TurnView.you { border: round $accent; }
+    TurnView.computer { border: round $warning; }
     LiveView { height: auto; border: round $secondary; padding: 0 1; }
     LiveView .thinking { color: $text-muted; text-style: italic; }
     LiveView Collapsible { padding: 0; border: none; }
@@ -336,11 +260,18 @@ class ChatApp(App):
                 Binding("ctrl+o", "toggle_merging", "Merging on/off"),
                 Binding("ctrl+s", "summary", "Summary"),
                 Binding("ctrl+x", "stop", "Stop"),
+                Binding("ctrl+g", "goal", "Auto mode"),
                 Binding("ctrl+q", "quit", "Quit", priority=True)]
 
-    def __init__(self, sides: list[Side], model: str = "", summary_path: Path | None = None):
+    def __init__(self, sides: list[Side], model: str = "", summary_path: Path | None = None, max_steps: int = 8,
+                 goal: str = "", minutes: float = 60, notes: list[str] = ()):
         super().__init__()
         self.sides = sides
+        self.max_steps = max_steps        # command runs per message, at most
+        self.goal = goal                  # auto mode starts with it when given
+        self.minutes = minutes            # auto mode stops after this
+        self.notes = list(notes)          # shown in each pane's panel ("CR.md loaded (12 lines)")
+        self.started_at = time.monotonic()   # the start of the session, or of auto mode
         self.main = sides[-1]             # the merging side: the keys act on it
         self.summary_path = summary_path
         self.model = model
@@ -354,7 +285,7 @@ class ChatApp(App):
         yield Static(id="tracker", markup=False)
         with Horizontal(id="panes"):
             for side in self.sides:
-                yield Pane(side, road=side is self.main)
+                yield Pane(side, road=side is self.main, notes=self.notes)
         yield Composer(id="input")
         yield Footer()
 
@@ -363,6 +294,8 @@ class ChatApp(App):
         self.query_one(Composer).focus()
         self.set_interval(0.25, self.tick)
         self.show_tracker()
+        if self.goal:
+            self.call_after_refresh(self.start_auto, self.goal)
 
     def pane(self, side: Side) -> Pane:
         return self.query_one(f"#pane-{side.name}", Pane)
@@ -375,6 +308,9 @@ class ChatApp(App):
 
     def show_tracker(self) -> None:
         lines = [side.tracker() for side in self.sides]
+        if any(side.auto_meter.calls for side in self.sides):
+            lines.append("auto  simulated user, counted apart: " + " · ".join(
+                f"{s.name} {s.auto_meter.calls} calls, {s.auto_meter.tokens:,} tokens" for s in self.sides))
         if len(self.sides) > 1:
             lines.append(CACHE_NOTE)
         self.query_one("#tracker", Static).update("\n".join(lines))
@@ -388,61 +324,94 @@ class ChatApp(App):
         if not text:
             return
         if self.busy:
-            self.notify("Still thinking: wait for the answer.")
+            self.notify("Still working: wait, or Ctrl+X to stop.")
             return
         sides = [s for s in ([self.main] if self.only_main else self.sides) if s.out_at is None]
         if not sides:
             self.notify("Out of context: no side takes more messages. Ctrl+S shows the summary.")
             return
         composer.clear()
-        self.busy, self.only_main = True, False
+        self.only_main = False
+        self.start_work(self.ask, sides, text, send_as)
+
+    def start_work(self, work, *args) -> None:
+        """Run `work` in the worker thread: a daemon, so quitting never waits for a slow model or command. The screen
+        is only touched through call_from_thread."""
+        self.busy = True
         for side in self.sides:
             side.meter.stop.clear()
-        for side in sides:
-            side.waiting = True
-            self.pane(side).add_pending(text)
+            side.auto_meter.stop.clear()
+            side.waiting = side.out_at is None
             self.pane(side).show_status()
-        # a daemon thread, so quitting never waits for a slow model; the UI is only touched through call_from_thread
-        threading.Thread(target=self.ask, args=(sides, text, send_as), daemon=True).start()
+        threading.Thread(target=work, args=args, daemon=True).start()
 
     def ask(self, sides: list[Side], text: str, send_as: str | None) -> None:
         """Runs in the worker thread: one side after the other, never two calls at once."""
         answered = 0
         for side in sides:
-            if not side.fits(text):
-                self.call_from_thread(self.ran_out, side)
-                continue
-            self.call_from_thread(self.begin, side)
-            try:
-                answer, decision = side.conv.send(text, send_as=send_as if side is self.main else None)
-            except Exception as e:        # the server is down or answered with an error: nothing changed
-                self.call_from_thread(self.failed, side, e)
-            else:
-                answered += 1
-                self.call_from_thread(self.answered, side, answer, decision)
+            answered += self.exchange(side, text, send_as if side is self.main else None, "you")
         self.call_from_thread(self.done, text, answered)
 
-    def begin(self, side: Side) -> None:
+    def exchange(self, side: Side, message: str, send_as: str | None, who: str) -> bool:
+        """Runs in the worker thread. Send one message to one side; then, while its answers ask for commands, run
+        them in the jail and send the results back as a message from the computer, at most `max_steps` times. On the
+        merging side those results go through the keep-or-merge decision like any message. True when the first
+        message was answered."""
+        for step in range(self.max_steps + 1):
+            if side.meter.stop.is_set():
+                return step > 0
+            if not side.fits(message):
+                self.call_from_thread(self.ran_out, side)
+                return step > 0
+            self.call_from_thread(self.begin, side, message, who)
+            try:
+                answer, decision = side.conv.send(message, send_as=send_as)
+            except Exception as e:        # the server is down, or stopped: nothing changed
+                self.call_from_thread(self.failed, side, e)
+                return step > 0
+            self.call_from_thread(self.answered, side, answer, decision, who)
+            commands = runs(answer) if side.runner else []
+            if not commands or side.out_at or side.meter.stop.is_set():
+                return True
+            if step == self.max_steps:
+                self.call_from_thread(self.notify, f"{side.name}: {self.max_steps} runs for this message; "
+                                                   "the last commands were not run.")
+                return True
+            self.call_from_thread(self.running, side)
+            side.last_runs = [side.run(command) for command in commands]
+            side.steps += 1
+            message, send_as, who = computer_message(side.last_runs, side.conv.long_chars - 100), None, "the computer"
+        return True
+
+    def begin(self, side: Side, message: str, who: str) -> None:
         side.waiting, side.started = False, time.monotonic()
         side.step, side.thinking, side.answer = "thinking…", "", ""
+        self.pane(side).add_pending(message, who)
         self.pane(side).show_status()
 
-    def answered(self, side: Side, answer: str, decision: Decision) -> None:
+    def answered(self, side: Side, answer: str, decision: Decision, who: str) -> None:
         side.started = None
         side.thinking = side.answer = ""
-        side.typed += 1
+        if who != "the computer":
+            side.typed += 1
+        request_id = side.conv.turns[-2].id
         if decision.action == MERGE:
-            merged_id = side.conv.turns[-2].id
-            side.merges.append((merged_id, side.conv.road(merged_id)))
+            side.merges.append((request_id, side.conv.road(request_id)))
+        if who != "you":
+            side.labels[request_id] = who if decision.action != MERGE else f"you, with {who}"
         side.writes += side.sandbox.write_all(answer)
         if side.meter.context >= side.ctx:      # the server's own counts say the window is full
-            side.out_at = side.typed
+            side.out_at, side.out_minute = side.typed, minutes_since(self.started_at)
         self.pane(side).show_decision(decision)
         self.pane(side).show()
         self.show_tracker()
 
+    def running(self, side: Side) -> None:
+        side.started, side.step = time.monotonic(), "running the commands…"
+        self.pane(side).show_status()
+
     def ran_out(self, side: Side) -> None:
-        side.waiting, side.out_at = False, side.typed + 1
+        side.waiting, side.out_at, side.out_minute = False, side.typed + 1, minutes_since(self.started_at)
         self.pane(side).show()
         self.show_tracker()
 
@@ -457,6 +426,9 @@ class ChatApp(App):
 
     def done(self, text: str, answered: int) -> None:
         self.busy = False
+        for side in self.sides:
+            side.waiting, side.started = False, None
+            self.pane(side).show_status()
         if not answered:
             self.give_back(text)          # no side took it
         self.show_tracker()
@@ -464,16 +436,62 @@ class ChatApp(App):
     def give_back(self, text: str) -> None:
         """Put a message back in the input, unless something new is being typed there."""
         composer = self.query_one(Composer)
-        if not composer.text.strip():
+        if text and not composer.text.strip():
             composer.text = text
             composer.move_cursor(composer.document.end)
 
+    # ---- auto mode --------------------------------------------------------------------------------------------------
+    def action_goal(self) -> None:
+        if self.busy:
+            self.notify("Still working: wait, or Ctrl+X to stop.")
+            return
+        self.push_screen(GoalModal(self.goal), self.start_auto)
+
+    def start_auto(self, goal: str | None) -> None:
+        if not goal:
+            return
+        self.goal, self.started_at = goal, time.monotonic()
+        self.notify(f"Auto mode for up to {self.minutes:g} minutes. Ctrl+X stops it.")
+        self.start_work(self.auto, goal)
+
+    def auto(self, goal: str) -> None:
+        """Runs in the worker thread. Each side's simulated user writes the next message and the side works on it,
+        the sides taking turns, until every side is done or out of context, the time is up, or stop."""
+        end = time.monotonic() + self.minutes * 60
+        while time.monotonic() < end and not any(s.meter.stop.is_set() for s in self.sides):
+            active = [s for s in self.sides if s.out_at is None and s.done_minute is None]
+            if not active:
+                break
+            for side in active:
+                if side.meter.stop.is_set() or time.monotonic() >= end:
+                    break
+                try:
+                    reply = side.next_auto(goal)
+                except Exception as e:
+                    self.call_from_thread(self.failed, side, e)
+                    self.call_from_thread(self.done, "", 1)
+                    return
+                if reply["done"]:
+                    self.call_from_thread(self.auto_done, side, reply)
+                elif reply["message"]:
+                    self.exchange(side, reply["message"], None, "you (auto)")
+        self.call_from_thread(self.done, "", 1)
+
+    def auto_done(self, side: Side, reply: dict) -> None:
+        side.done_minute, side.goal_done = minutes_since(self.started_at), not reply.get("unreadable")
+        note = ("GOAL DONE, says the simulated user." if side.goal_done
+                else "The simulated user's reply could not be read; this side stops here.")
+        self.pane(side).query_one(".decision", Static).update(note)
+        self.show_tracker()
+
     # ---- the other keys ---------------------------------------------------------------------------------------------
     def action_stop(self) -> None:
-        """Cut the model off. The answer being written is dropped and nothing in the chat changes."""
+        """Cut the model or the command off. The answer being written is dropped and nothing in the chat changes."""
         if self.busy:
             for side in self.sides:
                 side.meter.stop.set()
+                side.auto_meter.stop.set()
+
     def action_undo(self) -> None:
         if self.busy:
             self.notify("Wait for the answer first.")
@@ -486,9 +504,12 @@ class ChatApp(App):
             self.notify(str(e))
             return
         side.merges = [m for m in side.merges if m[0] != merged_id]
-        side.typed -= 1
-        self.give_back(typed)
-        note = "Your message is in the input again."
+        if "the computer" in side.labels.pop(merged_id, ""):
+            note = "The computer's results that were merged in are dropped."
+        else:
+            side.typed -= 1
+            self.give_back(typed)
+            note = "Your message is in the input again."
         if len(self.sides) > 1:
             self.only_main = True
             note += f" The next send goes to {side.name.upper()} alone (the other side already has it)."
@@ -513,7 +534,7 @@ class ChatApp(App):
 
     def summary(self) -> str:
         """The summary as text, saved as JSON to `summary_path` too."""
-        summary = {"model": self.model, "ctx": self.main.ctx, "reserve": self.main.reserve,
+        summary = {"model": self.model, "ctx": self.main.ctx, "reserve": self.main.reserve, "goal": self.goal,
                    "at": datetime.now().isoformat(timespec="seconds"),
                    "sides": {side.name: side.summary() for side in self.sides}}
         if self.summary_path:
@@ -574,6 +595,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--off", action="store_true", help="single: merging off at the start")
     ap.add_argument("--road", help="single: where the merged-away turns go (default <dir>/.requisition/road.db)")
     ap.add_argument("--think", choices=["on", "off"], default="on", help="the model's reasoning, shown dim (default on)")
+    ap.add_argument("--no-run", action="store_true", help="the model may not run commands")
+    ap.add_argument("--run-timeout", type=float, default=30, help="seconds a command may run (default 30)")
+    ap.add_argument("--max-steps", type=int, default=8, help="command runs per message, at most (default 8)")
+    ap.add_argument("--auto", metavar="GOAL", help="auto mode: a simulated user per side works toward GOAL "
+                                                   "(or put the goal in GOAL.md; Ctrl+G asks for one)")
+    ap.add_argument("--minutes", type=float, default=60, help="auto mode stops after this (default 60)")
     a = ap.parse_args(argv)
 
     root = Path(a.dir).expanduser().resolve()
@@ -587,12 +614,23 @@ def main(argv: list[str] | None = None) -> None:
         backend = OpenAICompatBackend(a.model, a.url or "http://127.0.0.1:8080/v1", options=options)
     else:
         backend = OllamaBackend(a.model, a.url or "http://127.0.0.1:11434", options={"num_ctx": a.ctx}, think=think)
+    runner = None
+    if not a.no_run:
+        if shutil.which("bwrap") and shutil.which("systemd-run"):
+            runner = run
+        else:
+            print("Commands are off: they need bwrap and systemd-run.")
+    rules = (root / "CR.md").read_text() if (root / "CR.md").is_file() else ""
+    notes = [f"CR.md loaded ({len(rules.splitlines())} lines)"] if rules.strip() else []
+    goal = a.auto or ((root / "GOAL.md").read_text().strip() if (root / "GOAL.md").is_file() else "")
+    side = dict(ctx=a.ctx, reserve=a.reserve, system=system_prompt(runner is not None, a.run_timeout, rules),
+                runner=runner, run_timeout=a.run_timeout)
     if a.single:
         road = Path(a.road).expanduser() if a.road else None
-        sides = [make_side("chat", backend, root, not a.off, a.ctx, a.reserve, road)]
+        sides = [make_side("chat", backend, root, not a.off, road=road, **side)]
     else:
-        sides = [make_side(name, backend, root / name, name == "on", a.ctx, a.reserve) for name in ("off", "on")]
-    summary = ChatApp(sides, a.model, root / "summary.json").run()
+        sides = [make_side(name, backend, root / name, name == "on", **side) for name in ("off", "on")]
+    summary = ChatApp(sides, a.model, root / "summary.json", a.max_steps, goal, a.minutes, notes).run()
     if summary:
         print(f"{summary}\n\nSaved to {root / 'summary.json'}")
 

@@ -80,7 +80,8 @@ python -m requisition.tui --help                         # the same program
 
 Options: `--model` (default `qwen4-gsq:q3_k`), `--url`, `--openai`, `--ctx` (default 32768, fixed for the whole
 chat), `--reserve` (default 2048 tokens kept for each answer), `--dir` (default: the folder you start in),
-`--single`, `--off`, `--road`, `--think on|off` (default on).
+`--single`, `--off`, `--road`, `--think on|off` (default on), `--no-run`, `--run-timeout` (default 30 s),
+`--max-steps` (default 8), `--auto GOAL`, `--minutes` (default 60).
 
 On start it looks at the folder: an empty one is used as it is; one with other files gets a warning with their
 count and first names (continue or quit); `off/` and `on/` left from an earlier session can be continued, or moved
@@ -115,7 +116,8 @@ It is saved as `<dir>/summary.json`.
 | Ctrl+T | show exactly what the model gets, for each side |
 | Ctrl+O | merging on or off from the next send (merging side) |
 | Ctrl+S | the summary |
-| Ctrl+X | stop: the answer being written is dropped, and nothing in the chat changes |
+| Ctrl+X | stop: the answer being written is dropped, a running command is killed, auto mode ends; nothing in the chat changes |
+| Ctrl+G | auto mode: asks for the goal |
 | Ctrl+Q | quit, with the summary |
 
 In the road box, Enter on a merge shows the turns it took out.
@@ -131,8 +133,53 @@ path. Code writes it (`src/requisition/sandbox.py`) and never runs anything. The
 - at most 1 MB per file and 20 files per answer; a block cut off before its closing fence is not written;
 - before a file is overwritten, the old one is copied to `<folder>/.requisition/history/<time>/<path>`.
 
+- `CR.md` is never written, at any depth.
+
 A rejected write is listed under "Files written" with the reason. The merged-away turns are kept in
 `<folder>/.requisition/road.db`.
+
+**Commands.** The model may also put shell commands in a fenced block whose info string is `run`, after its `file:`
+blocks. Code writes the files, then runs each `run` block as a shell script in a jail (`src/requisition/jail.py`):
+
+```
+systemd-run --user --scope --quiet -p MemoryMax=2G -p MemorySwapMax=0 -p TasksMax=128 --
+  prlimit --fsize=100000000 --
+  bwrap --unshare-all --die-with-parent --new-session --ro-bind /usr /usr
+    --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/sbin /sbin
+    --ro-bind /etc/ld.so.cache ... --ro-bind /etc/alternatives ... --ro-bind /etc/localtime ...
+    --proc /proc --dev /dev --tmpfs /tmp --bind <folder> /work
+    --ro-bind <folder>/.requisition /work/.requisition   (and CR.md, .git, .venv when there)
+    --chdir /work --clearenv --setenv PATH /usr/bin --setenv HOME /work --setenv TMPDIR /tmp --setenv LANG C.UTF-8
+    /bin/sh -c <the block>
+```
+
+The jail sees its folder at /work and nothing else of the home folder, has no network, and is killed (the whole
+process group) after `--run-timeout`. Output is kept to 8 KB, its head and its tail. Memory is capped at 2 GB, the
+processes at 128 (a fork bomb stops there), a file at 100 MB. A program that hits the memory cap may show a
+"Memory Shortage Avoided" notice on the desktop (systemd-oomd); that is the cap working. The jail's tests run it for
+real (g++, curl, ~/.ssh, a fork bomb, huge output); the memory one runs only with `CR_TEST_OOM=1`, for that notice.
+
+The results (each command, its exit code, its output) go back to the model as a message from "the computer", and
+it goes round again until it answers with no `run` block, after `--max-steps`, or on Ctrl+X. The message is cut to
+fit under 1,400 characters and holds no ``` fence, so on the merging side it goes through the normal keep-or-merge
+decision: a compile error after a request is a refinement of it, and the failure becomes a constraint of the merged
+request.
+
+**Auto mode.** `--auto "goal"`, a `GOAL.md` in the folder, or Ctrl+G. Each side gets a simulated user: the same
+model, with a fresh context each turn, that sees only the goal, that side's files, its last answer and its last run
+results, and answers `{"done": ..., "message": ...}`. The sides take turns until both are done or out of context,
+after `--minutes`, or on Ctrl+X. Its calls and tokens are counted on their own tracker line, apart from each side's
+context, and the summary adds the runs, when each side finished or ran out, and whether the goal was reported done.
+
+**CR.md.** Standing instructions, like CLAUDE.md. If the start folder has a `CR.md`, its text is added to the
+system prompt of every side and of the simulated users, and each pane shows "CR.md loaded (N lines)". For example:
+
+```markdown
+# Project rules
+- C++20, one file per class, no exceptions.
+- Build with: g++ -std=c++20 -Wall -Wextra -O2
+- Every program prints a one-line summary of what it did.
+```
 
 ## Layout
 

@@ -1,6 +1,7 @@
 """The terminal chat, run headless with Textual's pilot and the scripted fake model: no server, no GPU."""
 import asyncio
 import json
+import shutil
 
 import pytest
 
@@ -11,7 +12,7 @@ from conftest import FIRST, FIRST_ANSWER, MERGE_SCRIPT, MERGED, REFINE, FakeBack
 from requisition import Reply  # noqa: E402
 from requisition.meter import Stopped  # noqa: E402
 from requisition.tui import (ChatApp, Composer, LiveView, Pane, TextModal, TurnView, check_folder,  # noqa: E402
-                            make_side)
+                            make_side, system_prompt)
 
 
 def counted(reply, prompt, output):
@@ -176,3 +177,91 @@ def test_the_start_folder_check(tmp_path, capsys):
     assert check_folder(tmp_path, split=True, ask=lambda q: "f")
     [old] = (tmp_path / ".requisition").glob("old-*")
     assert (old / "on/a.cpp").exists() and not (tmp_path / "on").exists()
+
+
+# ---- commands, auto mode, CR.md ------------------------------------------------------------------------------------
+def wait_idle(app, pilot):
+    async def waiter():
+        for _ in range(500):
+            await pilot.pause(0.02)
+            if not app.busy:
+                break
+        await pilot.pause()
+    return waiter()
+
+
+BAD = "```file:main.cpp\nint main() { return nope; }\n```\n```run\ng++ -o main main.cpp && ./main\n```\n"
+GOOD = "Fixed.\n```file:main.cpp\n#include <cstdio>\nint main() { std::puts(\"hello\"); }\n```\n" \
+       "```run\ng++ -o main main.cpp && ./main\n```\n"
+
+
+@pytest.mark.skipif(not (shutil.which("bwrap") and shutil.which("systemd-run") and shutil.which("g++")),
+                    reason="needs bwrap, systemd-run and g++")
+def test_the_model_compiles_reads_the_error_fixes_and_runs_in_the_jail(tmp_path):
+    from requisition.jail import run as jail_run
+    fake = FakeBackend(BAD, verdict("", "new"), GOOD, verdict("", "new"), "It prints hello.")
+    side = make_side("chat", fake, tmp_path, True, 32768, 2048, system=system_prompt(True, 30), runner=jail_run)
+    app = ChatApp([side])
+
+    async def steps(pilot, send):
+        await send("Write a C++ hello world and run it")
+        assert side.steps == 2 and len(fake.calls) == 5
+        first, second = (t.content for t in side.conv.turns if side.labels.get(t.id) == "the computer")
+        assert "exit code 1" in first and "nope" in first and "```" not in first and len(first) < 1500
+        assert "exit code 0" in second and "hello" in second
+        assert [v.border_title for v in views(app, side)].count("the computer") == 2
+
+    run(app, steps)
+    assert "hello" in (tmp_path / "main.cpp").read_text()
+
+
+def test_the_run_loop_stops_at_max_steps(tmp_path):
+    from requisition.jail import Ran
+    ran = []
+    fake = FakeBackend(*["```run\necho again\n```\n"] * 4)
+    side = make_side("chat", fake, tmp_path, False, 32768, 2048,
+                     runner=lambda root, command, **kw: ran.append(command) or Ran(command, 0, "again\n", 0.1))
+    app = ChatApp([side], max_steps=2)
+
+    async def steps(pilot, send):
+        await send("loop")
+        assert side.steps == 2 and len(ran) == 2 and len(fake.calls) == 3
+
+    run(app, steps)
+
+
+def test_auto_mode_each_side_gets_its_own_simulated_user(tmp_path):
+    def script():
+        return FakeBackend({"done": False, "message": "Say hi."}, "hi", {"done": True, "message": ""})
+    off = make_side("off", script(), tmp_path / "off", False, 32768, 2048)
+    on = make_side("on", script(), tmp_path / "on", True, 32768, 2048)
+    app = ChatApp([off, on], "fake", tmp_path / "summary.json", goal="Get the assistant to say hi.")
+
+    async def steps(pilot, send):
+        await pilot.pause(0.1)
+        await wait_idle(app, pilot)
+        for side in (off, on):
+            assert side.goal_done and side.typed == 1 and side.meter.calls == 1 and side.auto_meter.calls == 2
+            assert [v.border_title for v in views(app, side)] == ["you (auto)", "model"]
+        assert "simulated user, counted apart" in str(app.query_one("#tracker").render())
+        await pilot.press("ctrl+q")
+
+    run(app, steps)
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    assert summary["goal"].startswith("Get the") and summary["sides"]["on"]["goal_reported_done"] is True
+    assert summary["sides"]["off"]["auto_calls"] == 2 and summary["sides"]["off"]["finished_at_minute"] is not None
+
+
+def test_cr_md_goes_into_every_system_prompt_and_the_panel(tmp_path):
+    system = system_prompt(False, 30, "Use C++20.\nNo exceptions.\n")
+    fake = FakeBackend({"done": True, "message": ""})
+    side = make_side("chat", fake, tmp_path, True, 32768, 2048, system=system)
+    assert "Use C++20." in side.conv.messages()[0]["content"]
+    side.next_auto("a goal")                                            # the simulated user sees it too
+    assert "Use C++20." in fake.calls[0]["messages"][0]["content"]
+    app = ChatApp([side], notes=["CR.md loaded (2 lines)"])
+
+    async def steps(pilot, send):
+        assert "CR.md loaded (2 lines)" in text_of(app, side, ".notes")
+
+    run(app, steps)
