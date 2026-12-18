@@ -222,12 +222,14 @@ class Side:
         return sum(len(turns) for _, turns in self.merges)
 
     def tracker(self) -> str:
-        """One line: context used now, then messages, then tokens processed and side calls, then seconds."""
+        """One line, name first, then a 10-character bar (a watcher reads the arms' names and bars off this shape):
+        context used now, messages, tokens processed and side calls, seconds, runs, then OUT OF CONTEXT or GOAL
+        DONE."""
         m, est = self.meter, "~" if self.meter.estimated else ""
         full = min(1.0, m.context / self.ctx)
         bar = "█" * round(10 * full) + "░" * (10 - round(10 * full))
         road = f", {self.on_road()} on the road" if self.merges or self.conv.merging else ""
-        runs = f" · {self.steps} runs" if self.steps else ""
+        runs = f" · {self.steps} runs" + (f", {self.pictures_made} pictures" if self.pictures_made else "")
         out = f"   OUT OF CONTEXT at message {self.out_at}" if self.out_at else ""
         done = "   GOAL DONE" if self.goal_done else ""
         return (f"{self.name:<5}{bar} {m.context / self.ctx:4.0%} {est}{m.context:,} tokens · messages: "

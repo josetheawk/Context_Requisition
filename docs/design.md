@@ -66,6 +66,27 @@ the cache: keep the context size (`num_ctx` in Ollama) fixed for a chat, because
 | A wrong KEEP | Costs tokens only; send the message as a refinement |
 | The cache is lost | Side calls and the answer call share the prefix; the context size never changes |
 
+## Artifacts: files at the tail, stubs in the history
+
+The first real demo showed where the context goes: most of it was copies of one 24 KB C++ file, repeated in every
+old answer. Merging does not help with that (it replaces a request and its answer, and the answer still holds the
+file), and it costs side calls: the merging arm processed 4 times the tokens of the plain one.
+
+The artifacts arm sends each `file:` block in a past answer as a one-line stub, made from the stored text alone, so
+a stub never changes once sent and the cached prefix holds. The current files ride on the newest message, once.
+That message is the tail and is never cached anyway. What can go wrong:
+
+| Failure | What happens |
+|---|---|
+| The files outgrow the room | Over 40% of `--ctx`, the largest files are listed by name and size only; the model can `cat` them in a run |
+| A command deletes or moves a file | It is left out of "Current files"; its stubs stay, as history |
+| A merge drops a file from the answer | On `both`, the file is no longer listed, though it is still on disk; the road keeps the old answer |
+| The model copies a stub instead of a file | Nothing is written: a stub is not a `file:` block |
+
+Eyes are separate: a text-only model cannot see what its program drew, so a vision model describes the newest new
+or changed picture after each run. Its words go into the computer's message like any output, and a failed look is
+said there, never raised.
+
 ## What a real test must show
 
 Marks set before any run, on labelled turns (refinements, new requests, chains, planted bad merges):
