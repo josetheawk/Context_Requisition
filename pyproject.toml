@@ -15,6 +15,10 @@ dependencies = ["httpx"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
+tui = ["textual>=8"]
+
+[project.scripts]
+requisition-chat = "requisition.tui:main"
 
 [project.urls]
 Source = "https://github.com/josetheawk/Context_Requisition"

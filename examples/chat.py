@@ -10,7 +10,7 @@ Commands: /new <text> sends as a new turn; /merge <text> sends as a refinement; 
 import argparse
 import sys
 
-from requisition import Conversation, OllamaBackend, OpenAICompatBackend, Road
+from requisition import MERGE, Conversation, OllamaBackend, OpenAICompatBackend, Road
 
 DIM, BOLD, END = "\033[2m", "\033[1m", "\033[0m"
 
@@ -66,7 +66,7 @@ def main() -> None:
             continue
         typed += len(text) + len(answer)
         print(f"{BOLD}ai>{END} {answer}\n")
-        if d.action == "MERGE":
+        if d.action == MERGE:
             print(f"{DIM}MERGED into one request: {d.request}{END}")
             if d.lost:
                 print(f"{DIM}The new answer dropped: {d.lost} (the earlier answer is in the road){END}")

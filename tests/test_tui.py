@@ -1,0 +1,134 @@
+"""The terminal chat, run headless with Textual's pilot and the scripted fake model: no server, no GPU."""
+import asyncio
+import json
+
+import pytest
+
+pytest.importorskip("textual")
+
+from conftest import FIRST, FIRST_ANSWER, MERGE_SCRIPT, MERGED, REFINE, FakeBackend, verdict  # noqa: E402
+
+from requisition import Reply  # noqa: E402
+from requisition.tui import ChatApp, Composer, Pane, TextModal, TurnView, make_side  # noqa: E402
+
+
+def counted(reply, prompt, output):
+    """A scripted reply with the server's own token counts."""
+    text = json.dumps(reply) if isinstance(reply, dict) else reply
+    return Reply(text, prompt_tokens=prompt, output_tokens=output)
+
+
+def run(app, steps):
+    """Drive the app headless: `steps(pilot, send)`, where `send(text, key)` types, sends and waits for the answers."""
+    async def drive():
+        async with app.run_test(size=(160, 50)) as pilot:
+            async def send(text, key="enter"):
+                app.query_one(Composer).text = text
+                await pilot.press(key)
+                for _ in range(200):                 # the worker thread answers, then the UI catches up
+                    if not app.busy:
+                        break
+                    await pilot.pause(0.02)
+                await pilot.pause()
+            await steps(pilot, send)
+    asyncio.run(drive())
+
+
+def views(app, side):
+    return list(app.query_one(f"#pane-{side.name}", Pane).query(TurnView))
+
+
+def text_of(app, side, selector):
+    return str(app.query_one(f"#pane-{side.name}", Pane).query_one(selector).render())
+
+
+def test_split_one_message_reaches_both_sides_and_the_tracker_adds_up(tmp_path):
+    off_fake = FakeBackend(counted("```file:a.txt\noff\n```\n", 100, 10), counted("Simpler: a phone book.", 130, 8))
+    on_fake = FakeBackend(counted(FIRST_ANSWER, 100, 10), *[counted(r, 120, 20) for r in MERGE_SCRIPT],
+                          counted("```file:a.txt\non\n```\n", 125, 9))
+    off = make_side("off", off_fake, tmp_path / "off", False, 1000, 100)
+    on = make_side("on", on_fake, tmp_path / "on", True, 1000, 100)
+    app = ChatApp([off, on], "fake", tmp_path / "summary.json")
+
+    async def steps(pilot, send):
+        await send(FIRST)
+        assert len(off_fake.calls) == 1 and len(on_fake.calls) == 1
+        await send(REFINE)
+        assert len(views(app, off)) == 4 and len(views(app, on)) == 2       # on: the merged pair only
+        assert "MERGED" in text_of(app, on, ".decision") and MERGED in text_of(app, on, ".decision")
+        assert "merging is off" in text_of(app, off, ".decision")
+        # every call counted, the side calls included; context = the last answer call's prompt + output
+        assert (off.meter.tokens, off.meter.side_calls, off.meter.context) == (110 + 138, 0, 138)
+        assert (on.meter.tokens, on.meter.side_calls, on.meter.context) == (110 + 3 * 140 + 134, 3, 134)
+        tracker = str(app.query_one("#tracker").render())
+        assert "248 tokens processed, 0 side calls" in tracker and "664 tokens processed, 3 side calls" in tracker
+        assert "2 typed, 4 in context" in tracker and "2 typed, 2 in context, 3 on the road" in tracker
+        assert "14%" in tracker and "13%" in tracker                         # 138 and 134 of 1,000
+        # each side wrote in its own folder only
+        assert (tmp_path / "off/a.txt").read_text() == "off\n" and (tmp_path / "on/a.txt").read_text() == "on\n"
+        await pilot.press("ctrl+t")
+        assert isinstance(app.screen, TextModal) and len(app.screen.query("TextArea")) == 2
+        await pilot.press("escape")
+        await pilot.press("ctrl+q")
+
+    run(app, steps)
+    summary = json.loads((tmp_path / "summary.json").read_text())["sides"]
+    assert summary["on"]["side_calls"] == 3 and summary["on"]["turns_merged_away"] == 3
+    assert summary["off"]["messages_in_context"] == 4 and summary["off"]["out_of_context_at_message"] is None
+
+
+def test_out_of_context_stops_one_side_and_the_other_goes_on(tmp_path):
+    # no server counts here, so characters / 4: the plain side's long answers fill 1,000 tokens by message 5
+    off_fake = FakeBackend(*["x" * 800] * 6)
+    on_fake = FakeBackend("ok", *[verdict("", "new"), "ok"] * 6)
+    off = make_side("off", off_fake, tmp_path / "off", False, 1000, 200)
+    on = make_side("on", on_fake, tmp_path / "on", True, 1000, 200)
+    app = ChatApp([off, on], "fake", tmp_path / "summary.json")
+
+    async def steps(pilot, send):
+        for n in range(1, 7):
+            await send(f"q{n}")
+        assert off.out_at == 5 and len(off_fake.calls) == 4                  # never sent past the window
+        assert on.out_at is None and on.typed == 6
+        assert "OUT OF CONTEXT at message 5" in text_of(app, off, ".status")
+        await pilot.press("ctrl+s")
+        assert isinstance(app.screen, TextModal)
+
+    run(app, steps)
+    summary = json.loads((tmp_path / "summary.json").read_text())["sides"]
+    assert summary["off"]["out_of_context_at_message"] == 5 and summary["off"]["messages_typed"] == 4
+    assert summary["on"]["messages_typed"] == 6 and summary["on"]["token_counts"].startswith("estimated")
+
+
+def test_a_full_window_reported_by_the_server_stops_the_side(tmp_path):
+    side = make_side("chat", FakeBackend(counted("long answer", 300, 250), "never sent"), tmp_path, True, 500, 0)
+    app = ChatApp([side])
+
+    async def steps(pilot, send):
+        await send("q1")
+        await send("q2")
+        assert side.out_at == 1 and side.typed == 1
+        assert app.query_one(Composer).text == "q2"                           # nobody took it: given back
+
+    run(app, steps)
+
+
+def test_single_chat_merges_writes_and_undoes(tmp_path):
+    fake = FakeBackend("Here.\n```file:notes/dns.md\n# DNS\n```\n", *MERGE_SCRIPT, "DNS is a phone book.")
+    side = make_side("chat", fake, tmp_path, True, 32768, 2048)
+    app = ChatApp([side], "fake")
+
+    async def steps(pilot, send):
+        await send(FIRST)
+        assert (tmp_path / "notes/dns.md").read_text() == "# DNS\n"
+        assert "+ notes/dns.md: new" in text_of(app, side, ".files")
+        await send(REFINE)
+        assert [v.border_title for v in views(app, side)] == ["you · merged request", "model"]
+        assert len(side.merges) == 1
+        await pilot.press("ctrl+b")
+        assert side.conv.messages()[1]["content"] == FIRST and side.merges == [] and side.typed == 1
+        assert app.query_one(Composer).text == REFINE
+        await pilot.press("ctrl+o")
+        assert side.conv.merging is False
+
+    run(app, steps)
