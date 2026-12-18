@@ -20,6 +20,7 @@ from pathlib import Path
 MAX_BYTES = 1_000_000                       # per file
 MAX_FILES = 20                              # per answer
 BLOCKED = {".git", ".venv", ".requisition"}   # no write lands inside one of these, at any depth
+PROTECTED = {"CR.md"}                         # the person's instructions: never written, at any depth
 HISTORY = Path(".requisition") / "history"    # old versions, kept before each overwrite
 
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")   # an opening fence and its info string
@@ -45,11 +46,11 @@ class Rejected(Exception):
     """A path or file the sandbox will not write; the message says why."""
 
 
-def parse(answer: str) -> list[Block]:
-    """The `file:` blocks in an answer, in order. Other fenced blocks are skipped whole, so a `file:` line shown
-    inside an example is not a file. A block closes on a line of the same fence character, at least as long as
-    the opening fence (so a file holding ``` lines can be opened with ````)."""
-    blocks: list[Block] = []
+def fences(answer: str) -> list[tuple[str, str, bool]]:
+    """Every fenced block in an answer, in order: (info string, body, closed). A block closes on a line of the same
+    fence character, at least as long as the opening fence (so a file holding ``` lines can be opened with ````);
+    `closed` is False when the answer ended inside it (cut off)."""
+    blocks: list[tuple[str, str, bool]] = []
     fence, info, body = "", "", []
     for line in answer.splitlines(keepends=True):
         bare = line.rstrip("\r\n")
@@ -58,14 +59,25 @@ def parse(answer: str) -> list[Block]:
             if m and not (m[1][0] == "`" and "`" in m[2]):    # a ``` info string never holds a backtick
                 fence, info, body = m[1], m[2].strip(), []
         elif bare.strip().startswith(fence) and set(bare.strip()) == {fence[0]}:
-            if info.startswith("file:"):
-                blocks.append(Block(info[len("file:"):].strip(), "".join(body)))
+            blocks.append((info, "".join(body), True))
             fence = ""
         else:
             body.append(line)
-    if fence and info.startswith("file:"):
-        blocks.append(Block(info[len("file:"):].strip(), "".join(body), closed=False))
+    if fence:
+        blocks.append((info, "".join(body), False))
     return blocks
+
+
+def parse(answer: str) -> list[Block]:
+    """The `file:` blocks in an answer, in order. Other fenced blocks are skipped whole, so a `file:` line shown
+    inside an example is not a file."""
+    return [Block(info[len("file:"):].strip(), body, closed) for info, body, closed in fences(answer)
+            if info.startswith("file:")]
+
+
+def runs(answer: str) -> list[str]:
+    """The `run` blocks in an answer: shell commands the model asks the computer to run. A cut-off one is left out."""
+    return [body for info, body, closed in fences(answer) if info == "run" and closed and body.strip()]
 
 
 class Sandbox:
@@ -94,6 +106,8 @@ class Sandbox:
             raise Rejected("the folder itself is not a file")
         if BLOCKED & inside:
             raise Rejected(f"inside {', '.join(sorted(BLOCKED & inside))}, which is never written")
+        if real.name in PROTECTED:
+            raise Rejected(f"{real.name} holds the person's instructions and is never written")
         if real.exists() and not real.is_file():
             raise Rejected("a folder or other non-file is there")
         return real

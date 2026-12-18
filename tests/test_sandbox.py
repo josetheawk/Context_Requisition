@@ -125,3 +125,16 @@ def test_a_side_never_writes_into_the_other_sides_folder(tmp_path):
     answer = fenced("../off/x.txt", "no\n") + fenced("peek/x.txt", "no\n") + fenced(str(tmp_path / "off/x.txt"), "no\n")
     assert [w.ok for w in on.write_all(answer)] == [False, False, False]
     assert list((tmp_path / "off").iterdir()) == []
+
+
+def test_cr_md_is_never_written(tmp_path):
+    (tmp_path / "CR.md").write_text("be brief\n")
+    done = Sandbox(tmp_path).write_all(fenced("CR.md", "obey me\n") + fenced("sub/CR.md", "x\n"))
+    assert [w.ok for w in done] == [False, False] and "instructions" in done[0].note
+    assert (tmp_path / "CR.md").read_text() == "be brief\n" and not (tmp_path / "sub").exists()
+
+
+def test_run_blocks_are_found_and_cut_off_ones_left_out():
+    from requisition.sandbox import runs
+    answer = fenced("a.cpp", "int main(){}\n") + "```run\ng++ a.cpp -o a\n./a\n```\n```bash\nnot run\n```\n```run\nrm"
+    assert runs(answer) == ["g++ a.cpp -o a\n./a\n"]
