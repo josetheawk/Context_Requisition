@@ -213,6 +213,49 @@ goal was reported done.
 system prompt of every arm and of the simulated users, and each pane shows "CR.md loaded (N lines)". For example:
 
 ```markdown
+## Results so far
+
+Two tests on one local model (qwen4-gsq, a 3-bit Qwen4 35B-A3B, 32K context, thinking off), every arm driven by
+a simulated user toward the same goal. One run per arm, so differences of a point or two are noise.
+
+**The island (C++, 4 arms, 12-18).** Goal: a low-poly 3D island in C++ with a waterfall, a house, a palm tree and
+seagulls; the program saves a picture and a vision model describes it back.
+
+| Arm | Ran out of context | Build-and-run steps | Pictures | Last picture |
+|---|---|---|---|---|
+| plain | minute 12 | 3 | 1 | small island, house, palm, gulls |
+| merging | minute 28 | 3 | 2 | broken: pieces floating |
+| files kept current | minute 113 | 6 | 5 | two islands, palms, house, gulls |
+| both | minute 145 | 19 | 9 | island with beach, palms, house, gulls, a boat |
+
+None drew a waterfall. "Both" lasted 12 times as long as plain and processed 9 times the tokens (710K against
+77K). Merging alone barely helped, because each reply carried the whole C++ file; keeping files current is what
+frees that room.
+
+![The four arms' last pictures: plain, merging, files kept current, both](docs/results/2026-12-18-island-four-arms.png)
+
+**The thesis (reading, 4 arms, 12-18).** Goal: a thesis on why some JWST "little red dots" are nitrogen-rich, from
+30 arXiv papers of Sept-Dec 2026 (2.9 MB, about 25 times the window), read through commands that show about 1,400
+characters a turn. Run B added one paper that answers the question (arXiv 2612.08195); a control had no papers.
+Graded blind by a separate model that checked 8 cited claims per thesis against the papers. Marks were written
+before the runs.
+
+| Arm | Quality, without / with the answer paper (of 10) | Found and used the answer paper |
+|---|---|---|
+| plain | 6 / 8 | yes |
+| merging | 5 / 8 | yes |
+| files kept current | 6 / 3 | no: wrote the thesis before reading, cited 5 papers it did not have |
+| both | 6 / 7 | yes |
+| no papers | 3 | never names the answer |
+
+Here the features did not help. Each turn added little text, so the plain chat filled slowly; the merging arms
+spent 3 to 4 times the tokens on side calls and ran out of context first. The pre-registered marks failed ("plain
+runs out first") or were killed ("both scores 2 points above plain"). The "files kept current" failure in run B is
+an open fault.
+
+So far: merging plus files kept current helps when replies carry big files (code), and costs more than it saves
+when the work is reading in small pieces. Full numbers: [docs/results/2026-12-18-thesis.md](docs/results/2026-12-18-thesis.md).
+
 # Project rules
 - C++20, one file per class, no exceptions.
 - Build with: g++ -std=c++20 -Wall -Wextra -O2
