@@ -15,7 +15,7 @@ dependencies = ["httpx"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
-tui = ["textual>=8"]
+tui = ["textual>=8", "pillow"]
 
 [project.scripts]
 requisition-chat = "requisition.tui:main"

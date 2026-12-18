@@ -43,6 +43,7 @@ except ImportError:
     raise SystemExit("The terminal chat needs Textual: pip install 'context-requisition[tui]'")
 
 from . import MERGE, Decision, OllamaBackend, OpenAICompatBackend, Turn
+from .eyes import Eyes
 from .jail import available, run
 from .meter import Stopped, chars
 from .sandbox import runs
@@ -324,6 +325,9 @@ class ChatApp(App):
         if any(side.auto_meter.calls for side in self.sides):
             lines.append("auto  simulated user, counted apart: " + " · ".join(
                 f"{s.name} {s.auto_meter.calls} calls, {s.auto_meter.tokens:,} tokens" for s in self.sides))
+        if any(side.eyes_calls for side in self.sides):
+            lines.append("eyes  pictures described, counted apart: " + " · ".join(
+                f"{s.name} {s.eyes_calls} calls, {s.eyes_seconds:.0f} s" for s in self.sides))
         if len(self.sides) > 1:
             lines.append(CACHE_NOTE)
         self.query_one("#tracker", Static).update("\n".join(lines))
@@ -393,7 +397,10 @@ class ChatApp(App):
             self.call_from_thread(self.running, side)
             side.last_runs = [side.run(command) for command in commands]
             side.steps += 1
-            message, send_as, who = computer_message(side.last_runs, side.conv.long_chars - 100), None, "the computer"
+            side.last_seen = side.look()
+            seen = f"\n{side.last_seen}\n" if side.last_seen else ""
+            room = side.conv.long_chars - 100 - len(seen)    # under the merge's size limit, the picture included
+            message, send_as, who = computer_message(side.last_runs, room) + seen, None, "the computer"
         return True
 
     def begin(self, side: Side, message: str, who: str) -> None:
@@ -618,6 +625,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--auto", metavar="GOAL", help="auto mode: a simulated user per side works toward GOAL "
                                                    "(or put the goal in GOAL.md; Ctrl+G asks for one)")
     ap.add_argument("--minutes", type=float, default=60, help="auto mode stops after this (default 60)")
+    ap.add_argument("--eyes", metavar="MODEL", help="a vision model in Ollama that describes the pictures the "
+                                                    "commands make (default: none, and the model cannot see them)")
     a = ap.parse_args(argv)
 
     arms = [] if a.single else [name.strip() for name in a.arms.split(",") if name.strip()]
@@ -640,11 +649,18 @@ def main(argv: list[str] | None = None) -> None:
             runner = run
         else:
             print("Commands are off: they need bwrap, prlimit and a systemd user session (systemd-run --user).")
+    eyes = None
+    if a.eyes:
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            ap.error("--eyes needs Pillow: pip install 'context-requisition[tui]'")
+        eyes = Eyes(a.eyes, a.url if a.url and not a.openai else "http://127.0.0.1:11434")
     rules = (root / "CR.md").read_text() if (root / "CR.md").is_file() else ""
     notes = [f"CR.md loaded ({len(rules.splitlines())} lines)"] if rules.strip() else []
     goal = a.auto or ((root / "GOAL.md").read_text().strip() if (root / "GOAL.md").is_file() else "")
     side = dict(ctx=a.ctx, reserve=a.reserve, system=system_prompt(runner is not None, a.run_timeout, rules),
-                runner=runner, run_timeout=a.run_timeout)
+                runner=runner, run_timeout=a.run_timeout, eyes=eyes)
     if a.single:
         road = Path(a.road).expanduser() if a.road else None
         sides = [make_side("chat", backend, root, not a.off, road=road, **side)]

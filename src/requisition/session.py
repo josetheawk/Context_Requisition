@@ -14,6 +14,7 @@ from typing import Callable
 from . import Conversation, Road, Turn
 from .artifacts import SYSTEM as ARTIFACTS_SYSTEM, Artifacts
 from .backends.base import Backend
+from .eyes import Eyes, changed, pictures, png
 from .jail import Ran
 from .meter import Meter, chars
 from .sandbox import Sandbox, Write
@@ -76,7 +77,9 @@ SUMMARY_ROWS = [("messages typed", "messages_typed"), ("messages in the final co
                 ("out of context at minute", "out_of_context_at_minute"),
                 ("goal reported done", "goal_reported_done"), ("finished at minute", "finished_at_minute"),
                 ("simulated user calls", "auto_calls"), ("simulated user tokens", "auto_tokens"),
-                ("file bytes kept out by stubs", "file_bytes_not_sent")]
+                ("file bytes kept out by stubs", "file_bytes_not_sent"), ("pictures made", "pictures_made"),
+                ("newest picture", "newest_picture"), ("eyes calls", "eyes_calls"), ("eyes seconds", "eyes_seconds")]
+SEEN_CHARS = 500    # the most of a picture's description that goes into the computer's message
 
 
 def trim(text: str, room: int) -> str:
@@ -110,7 +113,7 @@ class Side:
     simulated user, and whether it ran out of context."""
 
     def __init__(self, name: str, conv: Conversation, sandbox: Sandbox, meter: Meter, ctx: int, reserve: int,
-                 runner: Callable[..., Ran] | None = None, run_timeout: float = 30.0):
+                 runner: Callable[..., Ran] | None = None, run_timeout: float = 30.0, eyes: Eyes | None = None):
         self.name, self.conv, self.sandbox, self.meter = name, conv, sandbox, meter
         self.ctx = ctx                    # the context window, in tokens
         self.reserve = reserve            # room kept for the answer
@@ -123,6 +126,13 @@ class Side:
         self.merges: list[tuple[str, list[Turn]]] = []   # (merged request id, the turns it took out)
         self.writes: list[Write] = []     # every file write, rejected ones included
         self.last_runs: list[Ran] = []
+        self.eyes = eyes                  # describes the pictures the commands make; None: nobody looks
+        self.seen = pictures(sandbox.root)   # the pictures as they were at the last look
+        self.last_seen = ""               # what the eyes said after the last run
+        self.pictures_made = 0            # pictures found new or changed after a run
+        self.newest_picture: str | None = None
+        self.eyes_calls = 0               # counted apart from the arm's tokens
+        self.eyes_seconds = 0.0
         self.started: float | None = None   # when its model call began; None when it is not thinking
         self.waiting = False              # its turn comes after the other side's
         self.out_at: int | None = None    # the message it ran out of context at
@@ -157,6 +167,35 @@ class Side:
         self.step = f"running: {command.strip().splitlines()[0][:60] if command.strip() else ''}"
         return self.runner(self.sandbox.root, command, timeout=self.run_timeout, stop=self.meter.stop)
 
+    def look(self) -> str:
+        """After a run: find the pictures that are new or changed, and with eyes have the newest one described.
+        Returns the line for the computer's message ("" when there is nothing to say). A failure is said, not
+        raised."""
+        now = pictures(self.sandbox.root)
+        new, self.seen = changed(self.seen, now), now
+        if not new:
+            return ""
+        name, path = new[0], self.sandbox.root / new[0]
+        self.pictures_made += len(new)
+        self.newest_picture = str(path)
+        if not self.eyes:
+            return ""
+        try:
+            picture = png(path)
+        except Exception as e:
+            return f"The picture {name} could not be read as a picture: {e}"
+        self.step = f"the eyes model is looking at {name}…"
+        start = time.monotonic()
+        try:
+            text = self.eyes.describe(picture)
+        except Exception as e:
+            return f"The picture {name} could not be described: the eyes model did not answer ({e})."
+        finally:
+            self.eyes_calls += 1
+            self.eyes_seconds += time.monotonic() - start
+        text = trim(text.replace("`" * 3, "'" * 3), SEEN_CHARS)     # no fence in the computer's message
+        return f"The picture {name} shows: {text}"
+
     def next_auto(self, goal: str) -> dict:
         """The simulated user's next message: the same model with a fresh context each time, seeing only the goal,
         the folder's files, this side's last answer and its last run results. Returns {"done", "message"}; an
@@ -169,6 +208,7 @@ class Side:
                 else "The assistant has not been asked anything yet.")
         if self.last_runs:
             last += "\n\nThe computer's last results:\n" + computer_message(self.last_runs, 1500)
+            last += f"\n{self.last_seen}" if self.last_seen else ""
         system = [{"role": "system", "content": self.conv.system}] if self.conv.system else []
         task = {"role": "user", "content": AUTO.format(goal=goal, files=files, last=last)}
         reply = self.auto_meter.chat(system + [task], AUTO_SHAPE, {"temperature": 0.7, "max_tokens": 1024})
@@ -204,12 +244,15 @@ class Side:
                 "goal_reported_done": self.goal_done, "finished_at_minute": self.done_minute,
                 "auto_calls": self.auto_meter.calls, "auto_tokens": self.auto_meter.tokens,
                 "file_bytes_not_sent": self.conv.unsent if self.conv.files else None,
+                "pictures_made": self.pictures_made, "newest_picture": self.newest_picture,
+                "eyes_calls": self.eyes_calls if self.eyes else None,
+                "eyes_seconds": round(self.eyes_seconds, 1) if self.eyes else None,
                 "token_counts": "estimated (characters / 4)" if m.estimated else "the server's own"}
 
 
 def make_side(name: str, backend: Backend, root: Path, merging: bool, ctx: int, reserve: int,
               road: Path | None = None, system: str = SYSTEM + NO_RUN, runner: Callable[..., Ran] | None = None,
-              run_timeout: float = 30.0, artifacts: bool = False) -> Side:
+              run_timeout: float = 30.0, artifacts: bool = False, eyes: Eyes | None = None) -> Side:
     """A side with its own folder, and its own road in <folder>/.requisition/road.db unless `road` is given.
     Commands are run only with a `runner` (jail.run). With `artifacts`, file blocks in past answers are sent as
     stubs and the current files go with the newest message, in at most FILES_SHARE of `ctx`."""
@@ -220,7 +263,7 @@ def make_side(name: str, backend: Backend, root: Path, merging: bool, ctx: int, 
     files = Artifacts(sandbox, int(FILES_SHARE * ctx), lambda: meter.per_char) if artifacts else None
     conv = Conversation(meter, system=system + (ARTIFACTS_SYSTEM if artifacts else ""), road=Road(str(road)),
                         merging=merging, files=files, conv_id=datetime.now().strftime(f"{name}-%Y%m%d-%H%M%S"))
-    return Side(name, conv, sandbox, meter, ctx, reserve, runner, run_timeout)
+    return Side(name, conv, sandbox, meter, ctx, reserve, runner, run_timeout, eyes)
 
 
 def make_arm(name: str, backend: Backend, root: Path, ctx: int, reserve: int, **kwargs) -> Side:
