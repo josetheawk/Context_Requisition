@@ -1,18 +1,26 @@
 """A full-screen terminal chat with a local model, kept as state, not history.
 
-By default the screen is split in two, to compare: on the left a plain chat (merging off), on the right the same
-chat with merging on. Each message goes to both, the left first, then the right, never at once: one graphics card
-serves one request at a time. `--single` gives one chat instead.
+By default the screen is split in panes, to compare the same chat in up to four arms (--arms):
 
-    requisition-chat                                  # split; the files go in ./off/ and ./on/
+    off    a plain chat: every message is a new turn
+    on     merging: a follow-up is merged with the last request into one request and one answer
+    art    artifacts: past answers show a stub for each file, the newest message carries the current files
+    both   merging and artifacts
+
+Each message goes to every arm, one after the other, never at once: one graphics card serves one request at a time.
+`--single` gives one chat instead.
+
+    requisition-chat                                  # off, on and art; the files go in ./off/, ./on/ and ./art/
+    requisition-chat --arms off,on,art,both           # four panes
     requisition-chat --single --dir ~/scratch         # one chat; the files go in ~/scratch
 
-Across the top, for each side: the context used now, the messages, the tokens processed (side calls included) and
-the seconds. A side whose next prompt would not fit in --ctx stops there ("out of context"); the other carries on
-alone. Quitting (or Ctrl+S) prints a summary and saves it as <dir>/summary.json.
+Across the top, for each arm: the context used now, the messages, the tokens processed (side calls included) and
+the seconds. An arm whose next prompt would not fit in --ctx stops there ("out of context"); the others carry on.
+Quitting (or Ctrl+S) prints a summary and saves it as <dir>/summary.json.
 
 The model writes a file by answering with a ```file:path block (see sandbox.py). Code writes it only inside that
-side's folder. Nothing the model writes is ever run."""
+arm's folder. Commands in ```run blocks run in a jail (jail.py), and with --eyes a vision model describes the
+pictures they make (eyes.py)."""
 from __future__ import annotations
 
 import argparse
@@ -35,13 +43,13 @@ except ImportError:
     raise SystemExit("The terminal chat needs Textual: pip install 'context-requisition[tui]'")
 
 from . import MERGE, Decision, OllamaBackend, OpenAICompatBackend, Turn
-from .jail import run
+from .jail import available, run
 from .meter import Stopped, chars
 from .sandbox import runs
-from .session import Side, computer_message, make_side, minutes_since, summary_text, system_prompt
+from .session import ARMS, Side, computer_message, make_arm, make_side, minutes_since, summary_text, system_prompt
 
 ROAD_LABELS = ("the request", "its answer", "your message, merged in")   # a merge's road, in this order
-CACHE_NOTE = ("Both sides take turns on one model, so each pushes the other's cached prefix out and both pay full "
+CACHE_NOTE = ("The arms take turns on one model, so each pushes the others' cached prefix out and all pay full "
               "prompt processing: compare tokens, not seconds.")
 
 
@@ -124,6 +132,8 @@ class LiveView(Vertical):
         yield Markdown(classes="answer")
 
     def show(self, thinking: str, answer: str) -> None:
+        if not self.query(".thinking"):       # not composed yet: the next tick shows it
+            return
         self.query_one(".thinking", Static).update(thinking[-4000:])
         if answer and answer != getattr(self, "shown", ""):
             self.query_one(Collapsible).collapsed = True
@@ -134,8 +144,8 @@ class LiveView(Vertical):
 class Pane(Vertical):
     """One side on screen: its status line, its chat, and a panel with the last decision, the road and the files."""
 
-    def __init__(self, side: Side, road: bool, notes: list[str] = ()):
-        super().__init__(id=f"pane-{side.name}")
+    def __init__(self, side: Side, road: bool, notes: list[str] = (), classes: str = ""):
+        super().__init__(id=f"pane-{side.name}", classes=classes)
         self.side = side
         self.has_road = road
         self.notes = list(notes)
@@ -214,11 +224,12 @@ class Pane(Vertical):
         elif s.started is not None:
             line = f"{s.step} {time.monotonic() - s.started:.0f} s"
         elif s.waiting:
-            line = "waiting for the other side"
-        elif s.conv.merging:
-            line = "merging on: the model decides whether each message is new or refines the last"
+            line = "waiting for the other arms"
         else:
-            line = "merging off: every message is a new turn, as in a plain chat"
+            line = ("merging on: the model decides whether each message is new or refines the last" if s.conv.merging
+                    else "merging off: every message is a new turn")
+            if s.conv.files:
+                line += "; artifacts: old answers show file stubs, the newest message the current files"
         status = self.query_one(".status", Static)
         status.update(f"{s.name.upper()} · {line}")
         status.set_class(bool(s.out_at), "out")
@@ -235,7 +246,7 @@ class ChatApp(App):
     #tracker { height: auto; border: round $primary; padding: 0 1; }
     #panes { height: 1fr; }
     Pane { width: 1fr; }
-    #pane-off { border-right: solid $primary; }
+    Pane.divided { border-right: solid $primary; }
     Pane .status { height: auto; padding: 0 1; color: $text-muted; }
     Pane .status.out { color: $error; text-style: bold; }
     Pane .chat { width: 1fr; padding: 0 1; }
@@ -272,11 +283,12 @@ class ChatApp(App):
         self.minutes = minutes            # auto mode stops after this
         self.notes = list(notes)          # shown in each pane's panel ("CR.md loaded (12 lines)")
         self.started_at = time.monotonic()   # the start of the session, or of auto mode
-        self.main = sides[-1]             # the merging side: the keys act on it
+        # the merging arm the keys act on (undo, merging on/off): the last one with merging on
+        self.main = next((s for s in reversed(sides) if s.conv.merging), sides[-1])
         self.summary_path = summary_path
         self.model = model
         self.busy = False                 # a message is on its way to the sides
-        self.only_main = False            # after an undo, the next send goes to the merging side alone
+        self.only_main = False            # after an undo, the next send goes to the main arm alone
         folders = " and ".join(str(side.sandbox.root) for side in sides)
         self.sub_title = f"{model} · files go in {folders}"
 
@@ -284,8 +296,9 @@ class ChatApp(App):
         yield Header()
         yield Static(id="tracker", markup=False)
         with Horizontal(id="panes"):
-            for side in self.sides:
-                yield Pane(side, road=side is self.main, notes=self.notes)
+            for n, side in enumerate(self.sides, 1):
+                yield Pane(side, road=side.conv.merging, notes=self.notes,
+                           classes="divided" if n < len(self.sides) else "")
         yield Composer(id="input")
         yield Footer()
 
@@ -317,8 +330,8 @@ class ChatApp(App):
 
     # ---- sending ----------------------------------------------------------------------------------------------------
     def action_send(self, send_as: str | None = None) -> None:
-        """Send the input to every side that still has room. `send_as` ("keep" or "merge") is for the merging side
-        only; the plain side always keeps."""
+        """Send the input to every arm that still has room. `send_as` ("keep" or "merge") counts on the merging arms
+        only; the others always keep."""
         composer = self.query_one(Composer)
         text = composer.text.strip()
         if not text:
@@ -349,7 +362,7 @@ class ChatApp(App):
         """Runs in the worker thread: one side after the other, never two calls at once."""
         answered = 0
         for side in sides:
-            answered += self.exchange(side, text, send_as if side is self.main else None, "you")
+            answered += self.exchange(side, text, send_as, "you")
         self.call_from_thread(self.done, text, answered)
 
     def exchange(self, side: Side, message: str, send_as: str | None, who: str) -> bool:
@@ -512,7 +525,7 @@ class ChatApp(App):
             note = "Your message is in the input again."
         if len(self.sides) > 1:
             self.only_main = True
-            note += f" The next send goes to {side.name.upper()} alone (the other side already has it)."
+            note += f" The next send goes to {side.name.upper()} alone (the other arms already have it)."
         self.pane(side).query_one(".decision", Static).update(f"UNDONE: the last pair is back as it was. {note}")
         self.pane(side).show()
         self.show_tracker()
@@ -552,9 +565,10 @@ class ChatApp(App):
 OURS = {".requisition", "CR.md", "GOAL.md", "summary.json"}   # what the chat itself keeps in the start folder
 
 
-def check_folder(root: Path, split: bool, ask=input) -> bool:
-    """Say what is in the start folder before starting, and let the person choose. False means quit."""
-    earlier = [name for name in ("off", "on") if split and (root / name).is_dir()]
+def check_folder(root: Path, arms: list[str], ask=input) -> bool:
+    """Say what is in the start folder before starting, and let the person choose. `arms` are the arms' folder
+    names ([] for one chat in the folder itself). False means quit."""
+    earlier = [name for name in ARMS if (root / name).is_dir()] if arms else []
     other = sorted(p for p in root.iterdir() if p.name not in OURS and p.name not in earlier)
     if not other and not earlier:
         print(f"Clean folder: {root}")
@@ -563,7 +577,8 @@ def check_folder(root: Path, split: bool, ask=input) -> bool:
         files = sum(p.is_file() for p in other)
         names = ", ".join(p.name + ("/" if p.is_dir() else "") for p in other[:6]) + (", ..." if len(other) > 6 else "")
         print(f"{root} is not empty: {files} files and {len(other) - files} folders ({names}).")
-        print("In split mode the model writes only in off/ and on/; with --single it writes here, among them.")
+        print(f"Split, the model writes only in {', '.join(n + '/' for n in arms or ARMS)}; with --single it "
+              "writes here, among them.")
     if earlier:
         print(f"{' and '.join(n + '/' for n in earlier)} from an earlier session are here.")
         choice = ask("[c]ontinue with them, start [f]resh (they move to .requisition/old-<time>/), or [q]uit? ")
@@ -581,8 +596,8 @@ def check_folder(root: Path, split: bool, ask=input) -> bool:
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="requisition-chat",
-                                 description="A terminal chat kept as state, not history: by default merging off "
-                                             "and on side by side.")
+                                 description="A terminal chat kept as state, not history: by default the arms off, on "
+                                             "and art side by side.")
     ap.add_argument("--model", default="qwen4-gsq:q3_k")
     ap.add_argument("--url", help="the model server (default http://127.0.0.1:11434, or :8080/v1 with --openai)")
     ap.add_argument("--openai", action="store_true", help="the server speaks the OpenAI chat API (llama.cpp, vLLM)")
@@ -590,8 +605,10 @@ def main(argv: list[str] | None = None) -> None:
                     help="the context window in tokens, fixed for the whole chat (with Ollama a change reloads the "
                          "model); with --openai, give the server's own")
     ap.add_argument("--reserve", type=int, default=2048, help="tokens kept free for each answer")
-    ap.add_argument("--dir", default=".", help="split: the sides write in <dir>/off and <dir>/on; single: in <dir>")
-    ap.add_argument("--single", action="store_true", help="one chat instead of two side by side")
+    ap.add_argument("--dir", default=".", help="split: each arm writes in <dir>/<arm>; single: in <dir>")
+    ap.add_argument("--arms", default="off,on,art",
+                    help="the arms side by side, 1 to 4 of off, on, art, both (default off,on,art)")
+    ap.add_argument("--single", action="store_true", help="one chat instead of arms side by side")
     ap.add_argument("--off", action="store_true", help="single: merging off at the start")
     ap.add_argument("--road", help="single: where the merged-away turns go (default <dir>/.requisition/road.db)")
     ap.add_argument("--think", choices=["on", "off"], default="on", help="the model's reasoning, shown dim (default on)")
@@ -603,10 +620,13 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--minutes", type=float, default=60, help="auto mode stops after this (default 60)")
     a = ap.parse_args(argv)
 
+    arms = [] if a.single else [name.strip() for name in a.arms.split(",") if name.strip()]
+    if not a.single and (not 1 <= len(arms) <= 4 or len(set(arms)) < len(arms) or not set(arms) <= set(ARMS)):
+        ap.error(f"--arms {a.arms}: 1 to 4 different names out of {', '.join(ARMS)}")
     root = Path(a.dir).expanduser().resolve()
     if not root.is_dir():
         ap.error(f"--dir {a.dir} is not a folder")
-    if not check_folder(root, split=not a.single):
+    if not check_folder(root, arms):
         return
     think = a.think == "on"
     if a.openai:            # llama.cpp and vLLM read enable_thinking from the chat template's arguments
@@ -616,10 +636,10 @@ def main(argv: list[str] | None = None) -> None:
         backend = OllamaBackend(a.model, a.url or "http://127.0.0.1:11434", options={"num_ctx": a.ctx}, think=think)
     runner = None
     if not a.no_run:
-        if shutil.which("bwrap") and shutil.which("systemd-run"):
+        if available():
             runner = run
         else:
-            print("Commands are off: they need bwrap and systemd-run.")
+            print("Commands are off: they need bwrap, prlimit and a systemd user session (systemd-run --user).")
     rules = (root / "CR.md").read_text() if (root / "CR.md").is_file() else ""
     notes = [f"CR.md loaded ({len(rules.splitlines())} lines)"] if rules.strip() else []
     goal = a.auto or ((root / "GOAL.md").read_text().strip() if (root / "GOAL.md").is_file() else "")
@@ -629,7 +649,7 @@ def main(argv: list[str] | None = None) -> None:
         road = Path(a.road).expanduser() if a.road else None
         sides = [make_side("chat", backend, root, not a.off, road=road, **side)]
     else:
-        sides = [make_side(name, backend, root / name, name == "on", **side) for name in ("off", "on")]
+        sides = [make_arm(name, backend, root, **side) for name in arms]
     summary = ChatApp(sides, a.model, root / "summary.json", a.max_steps, goal, a.minutes, notes).run()
     if summary:
         print(f"{summary}\n\nSaved to {root / 'summary.json'}")

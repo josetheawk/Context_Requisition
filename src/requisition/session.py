@@ -1,5 +1,8 @@
-"""One side of the terminal chat, without the screen: its conversation, folder, meter, the commands it runs, its
-simulated user, and what the tracker and the summary say about it. The screen is in tui.py."""
+"""One arm of the terminal chat, without the screen: its conversation, folder, meter, the commands it runs, its
+simulated user, and what the tracker and the summary say about it. The screen is in tui.py.
+
+The arms differ in two switches: merging (follow-ups merged into one request and answer at the tail) and artifacts
+(file blocks in past answers sent as stubs, the current files once at the tail; see artifacts.py)."""
 from __future__ import annotations
 
 import json
@@ -9,6 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import Conversation, Road, Turn
+from .artifacts import SYSTEM as ARTIFACTS_SYSTEM, Artifacts
 from .backends.base import Backend
 from .jail import Ran
 from .meter import Meter, chars
@@ -61,6 +65,9 @@ ask for the next step, say what is wrong, or ask it to fix the errors; "" when d
 AUTO_SHAPE = {"type": "object", "required": ["done", "message"],
               "properties": {"done": {"type": "boolean"}, "message": {"type": "string"}}}
 
+ARMS = {"off": (False, False), "on": (True, False), "art": (False, True), "both": (True, True)}  # merging, artifacts
+FILES_SHARE = 0.4   # an artifacts arm's current files get at most this share of the context window
+
 SUMMARY_ROWS = [("messages typed", "messages_typed"), ("messages in the final context", "messages_in_context"),
                 ("turns merged away", "turns_merged_away"), ("peak context, tokens", "peak_context_tokens"),
                 ("peak context, % of --ctx", "peak_context_percent"), ("tokens processed", "tokens_processed"),
@@ -68,7 +75,8 @@ SUMMARY_ROWS = [("messages typed", "messages_typed"), ("messages in the final co
                 ("out of context at message", "out_of_context_at_message"),
                 ("out of context at minute", "out_of_context_at_minute"),
                 ("goal reported done", "goal_reported_done"), ("finished at minute", "finished_at_minute"),
-                ("simulated user calls", "auto_calls"), ("simulated user tokens", "auto_tokens")]
+                ("simulated user calls", "auto_calls"), ("simulated user tokens", "auto_tokens"),
+                ("file bytes kept out by stubs", "file_bytes_not_sent")]
 
 
 def trim(text: str, room: int) -> str:
@@ -142,7 +150,7 @@ class Side:
         """Whether the next call fits in the window. Checked here, before sending, because a server sent too much
         drops the oldest messages without saying so. The chat as it now stands plus the new message, at the server's
         own tokens per character from the last answer, plus room for the answer."""
-        size = (chars(self.conv.messages()) + len(text)) * self.meter.per_char
+        size = chars(self.conv.messages() + [self.conv.new_message(text)]) * self.meter.per_char
         return size + self.reserve <= self.ctx
 
     def run(self, command: str) -> Ran:
@@ -195,21 +203,30 @@ class Side:
                 "out_of_context_at_message": self.out_at, "out_of_context_at_minute": self.out_minute,
                 "goal_reported_done": self.goal_done, "finished_at_minute": self.done_minute,
                 "auto_calls": self.auto_meter.calls, "auto_tokens": self.auto_meter.tokens,
+                "file_bytes_not_sent": self.conv.unsent if self.conv.files else None,
                 "token_counts": "estimated (characters / 4)" if m.estimated else "the server's own"}
 
 
 def make_side(name: str, backend: Backend, root: Path, merging: bool, ctx: int, reserve: int,
               road: Path | None = None, system: str = SYSTEM + NO_RUN, runner: Callable[..., Ran] | None = None,
-              run_timeout: float = 30.0) -> Side:
+              run_timeout: float = 30.0, artifacts: bool = False) -> Side:
     """A side with its own folder, and its own road in <folder>/.requisition/road.db unless `road` is given.
-    Commands are run only with a `runner` (jail.run)."""
+    Commands are run only with a `runner` (jail.run). With `artifacts`, file blocks in past answers are sent as
+    stubs and the current files go with the newest message, in at most FILES_SHARE of `ctx`."""
     road = road or root / ".requisition" / "road.db"
     road.parent.mkdir(parents=True, exist_ok=True)
     root.mkdir(parents=True, exist_ok=True)
-    meter = Meter(backend)
-    conv = Conversation(meter, system=system, road=Road(str(road)), merging=merging,
-                        conv_id=datetime.now().strftime(f"{name}-%Y%m%d-%H%M%S"))
-    return Side(name, conv, Sandbox(root), meter, ctx, reserve, runner, run_timeout)
+    meter, sandbox = Meter(backend), Sandbox(root)
+    files = Artifacts(sandbox, int(FILES_SHARE * ctx), lambda: meter.per_char) if artifacts else None
+    conv = Conversation(meter, system=system + (ARTIFACTS_SYSTEM if artifacts else ""), road=Road(str(road)),
+                        merging=merging, files=files, conv_id=datetime.now().strftime(f"{name}-%Y%m%d-%H%M%S"))
+    return Side(name, conv, sandbox, meter, ctx, reserve, runner, run_timeout)
+
+
+def make_arm(name: str, backend: Backend, root: Path, ctx: int, reserve: int, **kwargs) -> Side:
+    """One of ARMS, in <root>/<name>."""
+    merging, artifacts = ARMS[name]
+    return make_side(name, backend, root / name, merging, ctx, reserve, artifacts=artifacts, **kwargs)
 
 
 def system_prompt(runs: bool, run_timeout: float, rules: str = "") -> str:
@@ -222,6 +239,8 @@ def summary_text(summary: dict) -> str:
     def cell(value) -> str:
         if isinstance(value, bool):
             return "yes" if value else "no"
+        if isinstance(value, str):
+            return value if len(value) <= 13 else "…" + value[-12:]
         return "-" if value is None else format(value, ",")
     names = list(summary["sides"])
     lines = [" " * 31 + "".join(f"{name:>14}" for name in names)]

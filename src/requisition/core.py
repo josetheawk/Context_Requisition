@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import asdict
+from typing import TYPE_CHECKING
 
 from .backends.base import Backend, Reply
 from .checks import lost
 from .decide import KEEP, MERGE, Decision, decide
 from .road import Road, Turn
+
+if TYPE_CHECKING:
+    from .artifacts import Artifacts
 
 LONG = 1500     # characters: longer text is not retyped into a merged request (slow, and it corrupts silently)
 FENCE = "```"   # text holding code is not retyped either
@@ -24,21 +28,31 @@ ANSWER = ("My request as it now stands:\n\n{request}\n\n"
 
 class Conversation:
     def __init__(self, backend: Backend, system: str = "", road: Road | None = None, conv_id: str = "chat",
-                 merging: bool = True, long_chars: int = LONG):
+                 merging: bool = True, long_chars: int = LONG, files: Artifacts | None = None):
         """`road` stores what merges take out (in memory when not given). `merging=False` makes every send a KEEP,
-        which sends the model exactly what a plain chat would."""
+        which sends the model exactly what a plain chat would. With `files`, file blocks in past answers are sent as
+        stubs and the newest message carries the current files (artifacts.py); the stored turns stay whole."""
         self.backend = backend
         self.system = system
         self.store = road or Road()
         self.conv_id = conv_id
         self.merging = merging
         self.long_chars = long_chars
+        self.files = files
+        self.unsent = 0                   # characters the file stubs kept out of the answer calls, summed
         self.turns: list[Turn] = []
 
     def messages(self) -> list[dict]:
-        """The condensed state the model gets: the system prompt, then each turn as it now stands."""
+        """The condensed state the model gets: the system prompt, then each turn as it now stands (with file stubs,
+        when `files` is set)."""
         head = [{"role": "system", "content": self.system}] if self.system else []
-        return head + [t.message() for t in self.turns]
+        turns = [t.message() for t in self.turns]
+        return head + ([self.files.stubbed(m) for m in turns] if self.files else turns)
+
+    def new_message(self, text: str) -> dict:
+        """A new message as it is sent: with `files`, the current files go with it."""
+        current = self.files.current(self.turns) if self.files else ""
+        return {"role": "user", "content": f"{text}\n\n{current}" if current else text}
 
     def send(self, text: str, send_as: str | None = None) -> tuple[str, Decision]:
         """Send a message and return the answer and the decision. `send_as` is KEEP or MERGE to override the model's
@@ -99,7 +113,7 @@ class Conversation:
 
     def _keep(self, text: str, decision: Decision) -> tuple[str, Decision]:
         """A plain chat turn: the messages so far plus the new one, byte for byte what a chat without merging sends."""
-        reply = self.backend.chat(self.messages() + [{"role": "user", "content": text}])
+        reply = self._answer(text)
         self._append(text, reply)
         self.store.log(self.conv_id, KEEP, asdict(decision))
         return reply.text, decision
@@ -108,8 +122,7 @@ class Conversation:
         """Answer the merged request after the chat through the old pair (so the old answer can be edited, not
         rewritten from nothing), then commit. Until the answer has finished, the old pair stays: a stopped or cut-off
         answer is kept as a plain answer to the typed message, and nothing is merged."""
-        task = {"role": "user", "content": ANSWER.format(request=decision.request)}
-        reply = self.backend.chat(self.messages() + [task])
+        reply = self._answer(ANSWER.format(request=decision.request))
         if not reply.finished:
             decision.action = KEEP
             decision.why = f"no merge: the answer did not finish ({reply.finish or 'no reason given'})"
@@ -125,6 +138,12 @@ class Conversation:
         self.turns[-2:] = [Turn(typed.id, "user", decision.request, merged=True),
                            Turn(_new_id(), "assistant", reply.text)]
         return reply.text, decision
+
+    def _answer(self, text: str) -> Reply:
+        """The answer call: the chat as it now stands, then the new message."""
+        if self.files:
+            self.unsent += self.files.unsent(self.turns)
+        return self.backend.chat(self.messages() + [self.new_message(text)])
 
     def _append(self, text: str, reply: Reply) -> None:
         self.turns += [Turn(_new_id(), "user", text), Turn(_new_id(), "assistant", reply.text, finished=reply.finished)]

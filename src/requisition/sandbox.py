@@ -50,21 +50,27 @@ def fences(answer: str) -> list[tuple[str, str, bool]]:
     """Every fenced block in an answer, in order: (info string, body, closed). A block closes on a line of the same
     fence character, at least as long as the opening fence (so a file holding ``` lines can be opened with ````);
     `closed` is False when the answer ended inside it (cut off)."""
-    blocks: list[tuple[str, str, bool]] = []
-    fence, info, body = "", "", []
-    for line in answer.splitlines(keepends=True):
+    return [(info, body, closed) for info, body, closed, _, _ in spans(answer)]
+
+
+def spans(answer: str) -> list[tuple[str, str, bool, int, int]]:
+    """The same blocks as fences(), each with the lines it takes: (info, body, closed, first line, line after it),
+    counted from 0 in answer.splitlines()."""
+    blocks: list[tuple[str, str, bool, int, int]] = []
+    fence, info, body, start = "", "", [], 0
+    for n, line in enumerate(answer.splitlines(keepends=True)):
         bare = line.rstrip("\r\n")
         if not fence:
             m = _FENCE.match(bare)
             if m and not (m[1][0] == "`" and "`" in m[2]):    # a ``` info string never holds a backtick
-                fence, info, body = m[1], m[2].strip(), []
+                fence, info, body, start = m[1], m[2].strip(), [], n
         elif bare.strip().startswith(fence) and set(bare.strip()) == {fence[0]}:
-            blocks.append((info, "".join(body), True))
+            blocks.append((info, "".join(body), True, start, n + 1))
             fence = ""
         else:
             body.append(line)
     if fence:
-        blocks.append((info, "".join(body), False))
+        blocks.append((info, "".join(body), False, start, len(answer.splitlines())))
     return blocks
 
 

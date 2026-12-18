@@ -1,6 +1,7 @@
 """The terminal chat, run headless with Textual's pilot and the scripted fake model: no server, no GPU."""
 import asyncio
 import json
+import re
 import shutil
 
 import pytest
@@ -10,9 +11,10 @@ pytest.importorskip("textual")
 from conftest import FIRST, FIRST_ANSWER, MERGE_SCRIPT, MERGED, REFINE, FakeBackend, verdict  # noqa: E402
 
 from requisition import Reply  # noqa: E402
+from requisition.jail import available  # noqa: E402
 from requisition.meter import Stopped  # noqa: E402
 from requisition.tui import (ChatApp, Composer, LiveView, Pane, TextModal, TurnView, check_folder,  # noqa: E402
-                            make_side, system_prompt)
+                            make_arm, make_side, system_prompt)
 
 
 def counted(reply, prompt, output):
@@ -103,6 +105,36 @@ def test_out_of_context_stops_one_side_and_the_other_goes_on(tmp_path):
     assert summary["on"]["messages_typed"] == 6 and summary["on"]["token_counts"].startswith("estimated")
 
 
+def test_four_arms_take_turns_and_one_running_out_does_not_stop_the_others(tmp_path):
+    fakes = {"off": FakeBackend(*["```file:a.cpp\n" + "x" * 800 + "\n```"] * 6),
+             "on": FakeBackend("ok", *[verdict("", "new"), "ok"] * 6),
+             "art": FakeBackend(*["```file:a.cpp\n" + "x" * 800 + "\n```"] * 6),
+             "both": FakeBackend("ok", *[verdict("", "new"), "ok"] * 6)}
+    arms = [make_arm(name, fake, tmp_path, 1000, 200) for name, fake in fakes.items()]
+    off, on, art, both = arms
+    app = ChatApp(arms, "fake", tmp_path / "summary.json")
+    assert app.main is both
+
+    async def steps(pilot, send):
+        for n in range(1, 7):
+            await send(f"q{n}")
+        assert off.out_at == 5 and len(fakes["off"].calls) == 4
+        assert [s.typed for s in (on, art, both)] == [6, 6, 6] and art.out_at is None    # stubs keep art going
+        for arm in arms:
+            assert text_of(app, arm, ".status").startswith(arm.name.upper() + " · ")
+        assert "artifacts" in text_of(app, art, ".status") and "artifacts" not in text_of(app, on, ".status")
+        lines = str(app.query_one("#tracker").render()).splitlines()
+        for arm, line in zip(arms, lines):
+            assert re.match(rf"{arm.name} +[█░]{{10}} +\d+% ", line), line
+        assert "OUT OF CONTEXT at message 5" in lines[0]
+        assert {p.name for p in tmp_path.iterdir()} >= {"off", "on", "art", "both"}
+        await pilot.press("ctrl+q")
+
+    run(app, steps)
+    summary = json.loads((tmp_path / "summary.json").read_text())["sides"]
+    assert summary["art"]["file_bytes_not_sent"] > 0 and summary["off"]["file_bytes_not_sent"] is None
+
+
 def test_a_full_window_reported_by_the_server_stops_the_side(tmp_path):
     side = make_side("chat", FakeBackend(counted("long answer", 300, 250), "never sent"), tmp_path, True, 500, 0)
     app = ChatApp([side])
@@ -168,13 +200,13 @@ def test_stop_cuts_the_answer_off_and_changes_nothing(tmp_path):
 
 
 def test_the_start_folder_check(tmp_path, capsys):
-    assert check_folder(tmp_path, split=True, ask=lambda q: "q") and "Clean folder" in capsys.readouterr().out
+    assert check_folder(tmp_path, ["off", "on"], ask=lambda q: "q") and "Clean folder" in capsys.readouterr().out
     (tmp_path / "notes.txt").write_text("x")
-    assert not check_folder(tmp_path, split=True, ask=lambda q: "q")
+    assert not check_folder(tmp_path, ["off", "on"], ask=lambda q: "q")
     assert "1 files and 0 folders (notes.txt)" in capsys.readouterr().out
     (tmp_path / "on").mkdir()
     (tmp_path / "on/a.cpp").write_text("int main(){}")
-    assert check_folder(tmp_path, split=True, ask=lambda q: "f")
+    assert check_folder(tmp_path, ["off", "on"], ask=lambda q: "f")
     [old] = (tmp_path / ".requisition").glob("old-*")
     assert (old / "on/a.cpp").exists() and not (tmp_path / "on").exists()
 
@@ -195,8 +227,7 @@ GOOD = "Fixed.\n```file:main.cpp\n#include <cstdio>\nint main() { std::puts(\"he
        "```run\ng++ -o main main.cpp && ./main\n```\n"
 
 
-@pytest.mark.skipif(not (shutil.which("bwrap") and shutil.which("systemd-run") and shutil.which("g++")),
-                    reason="needs bwrap, systemd-run and g++")
+@pytest.mark.skipif(not (shutil.which("g++") and available()), reason="needs g++ and a working jail")
 def test_the_model_compiles_reads_the_error_fixes_and_runs_in_the_jail(tmp_path):
     from requisition.jail import run as jail_run
     fake = FakeBackend(BAD, verdict("", "new"), GOOD, verdict("", "new"), "It prints hello.")
