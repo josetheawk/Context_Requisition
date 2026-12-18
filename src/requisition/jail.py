@@ -9,9 +9,12 @@ Limits: a timeout (the whole process group is killed), output capped at its head
 count capped by the scope (MemoryMax, TasksMax), and file size capped by prlimit."""
 from __future__ import annotations
 
+import functools
 import os
+import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -92,3 +95,16 @@ def run(root: Path, command: str, timeout: float = TIMEOUT, max_output: int = MA
     output += tail.decode(errors="replace")
     note = killed or (f"output cut: {total[0]:,} bytes in all" if cut > 0 else "")
     return Ran(command, None if killed else proc.returncode, output, time.monotonic() - start, note)
+
+
+@functools.cache
+def available() -> bool:
+    """Whether the jail works on this machine: bwrap, prlimit and a systemd user session, tried with one real run.
+    CI runners often have none of them, or block the namespaces bwrap needs."""
+    if not all(shutil.which(tool) for tool in ("bwrap", "systemd-run", "prlimit")):
+        return False
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            return run(Path(folder), "true", timeout=20).code == 0
+        except OSError:
+            return False

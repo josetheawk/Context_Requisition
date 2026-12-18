@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from requisition.jail import run
+from requisition.jail import available, run
 
-pytestmark = pytest.mark.skipif(not (shutil.which("bwrap") and shutil.which("systemd-run") and shutil.which("g++")),
-                                reason="needs bwrap, systemd-run and g++")
+pytestmark = pytest.mark.skipif(not (shutil.which("g++") and available()),
+                                reason="needs g++ and a working jail (bwrap, prlimit, systemd-run --user)")
 
 
 @pytest.fixture
