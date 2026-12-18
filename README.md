@@ -80,9 +80,11 @@ In this draft the chat itself lives in memory; the road and the decisions log ar
 ## Next
 
 - An OpenAI-compatible proxy, so any chat app can use this by changing its base URL.
-- A benchmark: two runs of one hour each with a local Qwen model, the feature on and off. A model plays the user
-  from a fixed goal list for a small game, code checks the goals, and each arm runs 3 times. Scored on goals met,
-  tokens in context and time.
+- A benchmark: two runs of one hour each with a local Qwen model, the feature on and off, 3 runs per arm. The task
+  is a simulator of a web service under load (arrivals, queues, timeouts, retries with backoff, a circuit breaker,
+  p50/p99 latency, autoscaling). A model plays the user from a fixed goal list and sees only which goals fail;
+  hidden tests check the simulator against queueing theory (Little's law, the single-server mean wait, request
+  conservation). Scored on goals met over time, tokens in context and time.
 
 ## License
 
