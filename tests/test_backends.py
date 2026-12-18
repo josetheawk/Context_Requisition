@@ -36,3 +36,23 @@ def test_openai_compat_forces_json_with_response_format():
     assert seen["url"] == "http://test/v1/chat/completions" and seen["auth"] == "Bearer k"
     assert seen["body"]["response_format"] == {"type": "json_schema", "json_schema": {"name": "reply", "schema": SHAPE}}
     assert seen["body"]["max_tokens"] == 5
+
+
+def test_ollama_reports_the_servers_token_counts():
+    _, transport = recorder({"message": {"content": "hi"}, "done_reason": "stop",
+                             "prompt_eval_count": 120, "prompt_eval_cached_count": 100, "eval_count": 7})
+    reply = OllamaBackend("m", url="http://test", transport=transport).chat([{"role": "user", "content": "hi"}])
+    assert (reply.prompt_tokens, reply.output_tokens) == (120, 7)
+
+
+def test_openai_compat_reports_usage():
+    _, transport = recorder({"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+                             "usage": {"prompt_tokens": 50, "completion_tokens": 3, "total_tokens": 53}})
+    reply = OpenAICompatBackend("m", url="http://test/v1", transport=transport).chat([{"role": "user", "content": "x"}])
+    assert (reply.prompt_tokens, reply.output_tokens) == (50, 3)
+
+
+def test_counts_are_none_when_the_server_gives_none():
+    _, transport = recorder({"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]})
+    reply = OpenAICompatBackend("m", url="http://test/v1", transport=transport).chat([{"role": "user", "content": "x"}])
+    assert reply.prompt_tokens is None and reply.output_tokens is None

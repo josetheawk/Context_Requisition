@@ -13,9 +13,12 @@ FINISHED = "stop"   # the finish reason both APIs give when the model ended its 
 @dataclass(frozen=True)
 class Reply:
     """A model's reply. `finish` is the server's own reason ("stop", "length", ...): only "stop" counts as a finished
-    answer, because a merge must never replace a whole answer with a cut-off one."""
+    answer, because a merge must never replace a whole answer with a cut-off one. `prompt_tokens` and `output_tokens`
+    are the server's own counts, when it reports them."""
     text: str
     finish: str = FINISHED
+    prompt_tokens: int | None = None
+    output_tokens: int | None = None
 
     @property
     def finished(self) -> bool:

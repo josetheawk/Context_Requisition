@@ -26,5 +26,7 @@ class OpenAICompatBackend:
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "reply", "schema": json_schema}}
         response = self.client.post("chat/completions", json=body)
         response.raise_for_status()
-        choice = response.json()["choices"][0]
-        return Reply(text=choice["message"].get("content") or "", finish=choice.get("finish_reason") or "")
+        data = response.json()
+        choice, usage = data["choices"][0], data.get("usage") or {}
+        return Reply(text=choice["message"].get("content") or "", finish=choice.get("finish_reason") or "",
+                     prompt_tokens=usage.get("prompt_tokens"), output_tokens=usage.get("completion_tokens"))

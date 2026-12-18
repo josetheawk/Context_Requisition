@@ -47,7 +47,8 @@ class Turn:
 
 class Road:
     def __init__(self, path: str = ":memory:"):
-        self.db = sqlite3.connect(path)
+        # a chat may send from a worker thread (the terminal UI does), one call at a time
+        self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.executescript(SCHEMA)
 
     def close(self) -> None:

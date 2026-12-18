@@ -25,4 +25,5 @@ class OllamaBackend:
         response = self.client.post("/api/chat", json=body)
         response.raise_for_status()
         data = response.json()
-        return Reply(text=data["message"]["content"], finish=data.get("done_reason") or "")
+        return Reply(text=data["message"]["content"], finish=data.get("done_reason") or "",
+                     prompt_tokens=data.get("prompt_eval_count"), output_tokens=data.get("eval_count"))
