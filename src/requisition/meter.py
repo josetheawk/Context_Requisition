@@ -4,10 +4,15 @@ A merge costs extra calls (decide, list, cover). A fair comparison with a plain 
 sits between the conversation and the backend and sees every call."""
 from __future__ import annotations
 
+import threading
 import time
+from typing import Callable
 
-from .backends.base import Backend, Reply
+from .backends.base import Backend, Reply, Stream
+from .decide import COVER_SHAPE, DECIDE_SHAPE, LIST_SHAPE
 
+STEPS = [(DECIDE_SHAPE, "deciding keep or merge…"), (LIST_SHAPE, "listing what still stands…"),
+         (COVER_SHAPE, "checking the merge…")]
 PER_CHAR = 0.25     # tokens per character when the server gives no count (chars / 4), and the least ever assumed
 
 
@@ -15,12 +20,23 @@ def chars(messages: list[dict]) -> int:
     return sum(len(m["content"]) for m in messages)
 
 
+class Stopped(Exception):
+    """The person pressed stop: the call was not made, or was cut off. Nothing in the chat changes."""
+
+
 class Meter:
     """A backend that passes each call on and counts it. Token counts are the server's own when it reports them;
-    otherwise characters / 4, and `estimated` is set."""
+    otherwise characters / 4, and `estimated` is set.
+
+    It also reports what is going on: `on_step` gets the name of each step as it starts, and with `on_stream` the
+    answer calls (not the side calls) are streamed to it. Setting `stop` cuts the current call off and refuses the
+    next ones until it is cleared."""
 
     def __init__(self, backend: Backend):
         self.backend = backend
+        self.on_step: Callable[[str], None] | None = None
+        self.on_stream: Stream | None = None
+        self.stop = threading.Event()
         self.calls = 0
         self.side_calls = 0               # calls that asked for JSON: the decide, list and cover calls
         self.tokens = 0                   # prompt + output, summed over every call
@@ -30,10 +46,17 @@ class Meter:
         self.per_char = PER_CHAR          # tokens per character in the last answer call, by the server's count
         self.estimated = False
 
-    def chat(self, messages: list[dict], json_schema: dict | None = None, options: dict | None = None) -> Reply:
+    def chat(self, messages: list[dict], json_schema: dict | None = None, options: dict | None = None,
+             stream: Stream | None = None) -> Reply:
+        if self.stop.is_set():
+            raise Stopped()
+        if self.on_step:
+            self.on_step(next((name for shape, name in STEPS if json_schema is shape), "answering…"))
+        if json_schema is None and self.on_stream:
+            stream = self._forward
         start = time.monotonic()
         try:
-            reply = self.backend.chat(messages, json_schema, options)
+            reply = self.backend.chat(messages, json_schema, options, **({"stream": stream} if stream else {}))
         finally:
             self.seconds += time.monotonic() - start
         counted = reply.prompt_tokens is not None and reply.output_tokens is not None
@@ -50,3 +73,8 @@ class Meter:
         if counted:
             self.per_char = max(PER_CHAR, self.context / max(1, chars(messages) + len(reply.text)))
         return reply
+
+    def _forward(self, kind: str, piece: str) -> None:
+        if self.stop.is_set():
+            raise Stopped()               # ends the stream: the server stops when the connection closes
+        self.on_stream(kind, piece)

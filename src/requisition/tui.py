@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import threading
 import time
 from datetime import datetime
@@ -28,14 +29,14 @@ try:
     from textual.binding import Binding
     from textual.containers import Horizontal, Vertical, VerticalScroll
     from textual.screen import ModalScreen
-    from textual.widgets import Footer, Header, Markdown, OptionList, Static, TextArea
+    from textual.widgets import Collapsible, Footer, Header, Markdown, OptionList, Static, TextArea
     from textual.widgets.option_list import Option
 except ImportError:
     raise SystemExit("The terminal chat needs Textual: pip install 'context-requisition[tui]'")
 
 from . import MERGE, Conversation, Decision, OllamaBackend, OpenAICompatBackend, Road, Turn
 from .backends.base import Backend
-from .meter import Meter, chars
+from .meter import Meter, Stopped, chars
 from .sandbox import Sandbox, Write
 
 SYSTEM = """You are a helpful assistant in a chat in the user's terminal.
@@ -76,6 +77,21 @@ class Side:
         self.started: float | None = None   # when its model call began; None when it is not thinking
         self.waiting = False              # its turn comes after the other side's
         self.out_at: int | None = None    # the message it ran out of context at
+        self.step = "thinking…"           # what the model is doing now
+        self.thinking = ""                # the answer being streamed: the reasoning (never put in the chat) ...
+        self.answer = ""                  # ... and the answer; both written by the worker thread
+        meter.on_step, meter.on_stream = self._step, self._stream
+
+    def _step(self, name: str) -> None:
+        self.step = name
+        if name == "answering…":
+            self.thinking = self.answer = ""
+
+    def _stream(self, kind: str, piece: str) -> None:
+        if kind == "thinking":
+            self.thinking += piece
+        else:
+            self.answer += piece
 
     def fits(self, text: str) -> bool:
         """Whether the next call fits in the window. Checked here, before sending, because a server sent too much
@@ -178,6 +194,23 @@ class TextModal(ModalScreen):
                 yield area
 
 
+class LiveView(Vertical):
+    """An answer as it streams in: the model's thinking in dim text, folded once the answer starts, then the
+    answer."""
+
+    def compose(self) -> ComposeResult:
+        with Collapsible(title="thinking", collapsed=False):
+            yield Static(classes="thinking", markup=False)
+        yield Markdown(classes="answer")
+
+    def show(self, thinking: str, answer: str) -> None:
+        self.query_one(".thinking", Static).update(thinking[-4000:])
+        if answer and answer != getattr(self, "shown", ""):
+            self.query_one(Collapsible).collapsed = True
+            self.query_one(".answer", Markdown).update(answer)
+            self.shown = answer
+
+
 class Pane(Vertical):
     """One side on screen: its status line, its chat, and a panel with the last decision, the road and the files."""
 
@@ -216,7 +249,7 @@ class Pane(Vertical):
             if view.turn != turn:
                 break
             same += 1
-        for view in shown[same:]:
+        for view in [*shown[same:], *chat.query(LiveView)]:
             view.remove()
         chat.mount_all([TurnView(turn) for turn in turns[same:]])
         for road in self.query(".road").results(OptionList):
@@ -226,6 +259,19 @@ class Pane(Vertical):
         files = [f"{'+' if w.ok else 'x'} {w.path}: {w.note}" for w in self.side.writes]
         self.query_one(".files", Static).update("\n".join(files) or "None yet.")
         self.show_status()
+
+    def show_live(self) -> None:
+        """The answer streaming in, if any."""
+        if not (self.side.thinking or self.side.answer):
+            return
+        chat = self.query_one(".chat")
+        live = next(iter(chat.query(LiveView)), None)
+        if live is None:
+            live = LiveView()
+            chat.mount(live)
+            self.call_after_refresh(live.show, self.side.thinking, self.side.answer)
+        else:
+            live.show(self.side.thinking, self.side.answer)
 
     def show_decision(self, d: Decision) -> None:
         if d.action == MERGE:
@@ -243,7 +289,7 @@ class Pane(Vertical):
             line = (f"OUT OF CONTEXT at message {s.out_at} (peak {s.meter.peak / s.ctx:.0%} of {s.ctx:,}): "
                     "this side takes no more messages")
         elif s.started is not None:
-            line = f"thinking… {time.monotonic() - s.started:.0f} s"
+            line = f"{s.step} {time.monotonic() - s.started:.0f} s"
         elif s.waiting:
             line = "waiting for the other side"
         elif s.conv.merging:
@@ -275,6 +321,9 @@ class ChatApp(App):
     Pane .road { max-height: 10; }
     TurnView { border: round $secondary; padding: 0 1; margin: 0 0 1 0; }
     TurnView.you { border: round $accent; }
+    LiveView { height: auto; border: round $secondary; padding: 0 1; }
+    LiveView .thinking { color: $text-muted; text-style: italic; }
+    LiveView Collapsible { padding: 0; border: none; }
     Composer { height: 5; }
     TextModal { align: center middle; }
     TextModal Horizontal { width: 95%; height: 90%; }
@@ -286,6 +335,7 @@ class ChatApp(App):
                 Binding("ctrl+t", "model_sees", "Model sees"),
                 Binding("ctrl+o", "toggle_merging", "Merging on/off"),
                 Binding("ctrl+s", "summary", "Summary"),
+                Binding("ctrl+x", "stop", "Stop"),
                 Binding("ctrl+q", "quit", "Quit", priority=True)]
 
     def __init__(self, sides: list[Side], model: str = "", summary_path: Path | None = None):
@@ -311,7 +361,7 @@ class ChatApp(App):
     def on_mount(self) -> None:
         self.query_one("#tracker").border_title = "Context used, messages, tokens processed, seconds"
         self.query_one(Composer).focus()
-        self.set_interval(1, self.tick)
+        self.set_interval(0.25, self.tick)
         self.show_tracker()
 
     def pane(self, side: Side) -> Pane:
@@ -321,6 +371,7 @@ class ChatApp(App):
         for side in self.sides:
             if side.started is not None:
                 self.pane(side).show_status()
+                self.pane(side).show_live()
 
     def show_tracker(self) -> None:
         lines = [side.tracker() for side in self.sides]
@@ -345,6 +396,8 @@ class ChatApp(App):
             return
         composer.clear()
         self.busy, self.only_main = True, False
+        for side in self.sides:
+            side.meter.stop.clear()
         for side in sides:
             side.waiting = True
             self.pane(side).add_pending(text)
@@ -371,10 +424,12 @@ class ChatApp(App):
 
     def begin(self, side: Side) -> None:
         side.waiting, side.started = False, time.monotonic()
+        side.step, side.thinking, side.answer = "thinking…", "", ""
         self.pane(side).show_status()
 
     def answered(self, side: Side, answer: str, decision: Decision) -> None:
         side.started = None
+        side.thinking = side.answer = ""
         side.typed += 1
         if decision.action == MERGE:
             merged_id = side.conv.turns[-2].id
@@ -393,7 +448,11 @@ class ChatApp(App):
 
     def failed(self, side: Side, error: Exception) -> None:
         side.started = None
-        self.notify(f"{side.name}: the model server did not answer: {error}", severity="error", timeout=10)
+        side.thinking = side.answer = ""
+        if isinstance(error, Stopped):
+            self.notify(f"{side.name}: stopped; nothing changed on this side.")
+        else:
+            self.notify(f"{side.name}: the model server did not answer: {error}", severity="error", timeout=10)
         self.pane(side).show()
 
     def done(self, text: str, answered: int) -> None:
@@ -410,6 +469,11 @@ class ChatApp(App):
             composer.move_cursor(composer.document.end)
 
     # ---- the other keys ---------------------------------------------------------------------------------------------
+    def action_stop(self) -> None:
+        """Cut the model off. The answer being written is dropped and nothing in the chat changes."""
+        if self.busy:
+            for side in self.sides:
+                side.meter.stop.set()
     def action_undo(self) -> None:
         if self.busy:
             self.notify("Wait for the answer first.")
@@ -464,6 +528,36 @@ class ChatApp(App):
         self.exit(self.summary())         # main() prints it once the screen is back to normal
 
 
+OURS = {".requisition", "CR.md", "GOAL.md", "summary.json"}   # what the chat itself keeps in the start folder
+
+
+def check_folder(root: Path, split: bool, ask=input) -> bool:
+    """Say what is in the start folder before starting, and let the person choose. False means quit."""
+    earlier = [name for name in ("off", "on") if split and (root / name).is_dir()]
+    other = sorted(p for p in root.iterdir() if p.name not in OURS and p.name not in earlier)
+    if not other and not earlier:
+        print(f"Clean folder: {root}")
+        return True
+    if other:
+        files = sum(p.is_file() for p in other)
+        names = ", ".join(p.name + ("/" if p.is_dir() else "") for p in other[:6]) + (", ..." if len(other) > 6 else "")
+        print(f"{root} is not empty: {files} files and {len(other) - files} folders ({names}).")
+        print("In split mode the model writes only in off/ and on/; with --single it writes here, among them.")
+    if earlier:
+        print(f"{' and '.join(n + '/' for n in earlier)} from an earlier session are here.")
+        choice = ask("[c]ontinue with them, start [f]resh (they move to .requisition/old-<time>/), or [q]uit? ")
+        if choice.strip().lower().startswith("f"):
+            old = root / ".requisition" / datetime.now().strftime("old-%Y%m%d-%H%M%S")
+            old.mkdir(parents=True)
+            for name in earlier:
+                shutil.move(root / name, old / name)
+            print(f"Moved to {old}")
+            return True
+    else:
+        choice = ask("[c]ontinue or [q]uit? ")
+    return choice.strip().lower().startswith(("c", "f"))
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="requisition-chat",
                                  description="A terminal chat kept as state, not history: by default merging off "
@@ -479,15 +573,20 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--single", action="store_true", help="one chat instead of two side by side")
     ap.add_argument("--off", action="store_true", help="single: merging off at the start")
     ap.add_argument("--road", help="single: where the merged-away turns go (default <dir>/.requisition/road.db)")
+    ap.add_argument("--think", choices=["on", "off"], default="on", help="the model's reasoning, shown dim (default on)")
     a = ap.parse_args(argv)
 
     root = Path(a.dir).expanduser().resolve()
     if not root.is_dir():
         ap.error(f"--dir {a.dir} is not a folder")
-    if a.openai:
-        backend = OpenAICompatBackend(a.model, a.url or "http://127.0.0.1:8080/v1")
+    if not check_folder(root, split=not a.single):
+        return
+    think = a.think == "on"
+    if a.openai:            # llama.cpp and vLLM read enable_thinking from the chat template's arguments
+        options = {} if think else {"chat_template_kwargs": {"enable_thinking": False}}
+        backend = OpenAICompatBackend(a.model, a.url or "http://127.0.0.1:8080/v1", options=options)
     else:
-        backend = OllamaBackend(a.model, a.url or "http://127.0.0.1:11434", options={"num_ctx": a.ctx})
+        backend = OllamaBackend(a.model, a.url or "http://127.0.0.1:11434", options={"num_ctx": a.ctx}, think=think)
     if a.single:
         road = Path(a.road).expanduser() if a.road else None
         sides = [make_side("chat", backend, root, not a.off, a.ctx, a.reserve, road)]

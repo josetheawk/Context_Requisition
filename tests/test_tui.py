@@ -9,7 +9,9 @@ pytest.importorskip("textual")
 from conftest import FIRST, FIRST_ANSWER, MERGE_SCRIPT, MERGED, REFINE, FakeBackend, verdict  # noqa: E402
 
 from requisition import Reply  # noqa: E402
-from requisition.tui import ChatApp, Composer, Pane, TextModal, TurnView, make_side  # noqa: E402
+from requisition.meter import Stopped  # noqa: E402
+from requisition.tui import (ChatApp, Composer, LiveView, Pane, TextModal, TurnView, check_folder,  # noqa: E402
+                            make_side)
 
 
 def counted(reply, prompt, output):
@@ -132,3 +134,45 @@ def test_single_chat_merges_writes_and_undoes(tmp_path):
         assert side.conv.merging is False
 
     run(app, steps)
+
+
+def test_answers_stream_the_side_calls_do_not_and_thinking_stays_out(tmp_path):
+    fake = FakeBackend(Reply(FIRST_ANSWER, thinking="I should be brief."), *MERGE_SCRIPT,
+                       Reply("A phone book.", thinking="simpler"))
+    side = make_side("chat", fake, tmp_path, True, 32768, 2048)
+    steps_seen = []
+    side.meter.on_step = lambda name: steps_seen.append(name)   # what the pane shows as the status
+    app = ChatApp([side])
+
+    async def steps(pilot, send):
+        await send(FIRST)
+        await send(REFINE)
+        assert [c["streamed"] for c in fake.calls] == [True, False, False, False, True]
+        assert not app.query(LiveView)                                  # replaced by the finished answer
+        assert all("brief" not in m["content"] and "simpler" not in m["content"] for m in side.conv.messages())
+
+    run(app, steps)
+    assert steps_seen == ["answering…", "deciding keep or merge…", "listing what still stands…",
+                          "checking the merge…", "answering…"]
+
+
+def test_stop_cuts_the_answer_off_and_changes_nothing(tmp_path):
+    side = make_side("chat", FakeBackend(FIRST_ANSWER), tmp_path, True, 32768, 2048)
+    side.meter.on_stream = lambda kind, text: side.meter.stop.set()     # stop as soon as text comes
+    with pytest.raises(Stopped):
+        side.conv.send(FIRST)
+    assert side.conv.turns == [] and side.meter.stop.is_set()
+    with pytest.raises(Stopped):                                        # and no call is made until it is cleared
+        side.conv.send(FIRST)
+
+
+def test_the_start_folder_check(tmp_path, capsys):
+    assert check_folder(tmp_path, split=True, ask=lambda q: "q") and "Clean folder" in capsys.readouterr().out
+    (tmp_path / "notes.txt").write_text("x")
+    assert not check_folder(tmp_path, split=True, ask=lambda q: "q")
+    assert "1 files and 0 folders (notes.txt)" in capsys.readouterr().out
+    (tmp_path / "on").mkdir()
+    (tmp_path / "on/a.cpp").write_text("int main(){}")
+    assert check_folder(tmp_path, split=True, ask=lambda q: "f")
+    [old] = (tmp_path / ".requisition").glob("old-*")
+    assert (old / "on/a.cpp").exists() and not (tmp_path / "on").exists()

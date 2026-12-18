@@ -71,14 +71,24 @@ right it is on. Each message goes to both, the left first, then the right, never
 
 ```bash
 pip install -e ".[tui]"
-mkdir -p ~/scratch/cr-demo
-requisition-chat --dir ~/scratch/cr-demo                 # split: files go in cr-demo/off and cr-demo/on
-requisition-chat --single --dir ~/scratch/cr-demo        # one chat, merging on (--off to start with it off)
+ln -s "$PWD/.venv/bin/requisition-chat" ~/.local/bin/cr  # a short name (check first that `type cr` finds nothing)
+mkdir -p ~/scratch/cr-demo && cd ~/scratch/cr-demo
+cr                                                       # split: files go in ./off and ./on
+cr --single                                              # one chat, merging on (--off to start with it off)
 python -m requisition.tui --help                         # the same program
 ```
 
 Options: `--model` (default `qwen4-gsq:q3_k`), `--url`, `--openai`, `--ctx` (default 32768, fixed for the whole
-chat), `--reserve` (default 2048 tokens kept for each answer), `--dir`, `--single`, `--off`, `--road`.
+chat), `--reserve` (default 2048 tokens kept for each answer), `--dir` (default: the folder you start in),
+`--single`, `--off`, `--road`, `--think on|off` (default on).
+
+On start it looks at the folder: an empty one is used as it is; one with other files gets a warning with their
+count and first names (continue or quit); `off/` and `on/` left from an earlier session can be continued, or moved
+to `.requisition/old-<time>/` to start fresh. Nothing is deleted.
+
+Answers stream in as they are written: the model's thinking in dim text, folded once the answer starts (it is
+never put into the chat), then the answer. While the side calls run, the pane says which step is running
+("deciding keep or merge…", "checking the merge…").
 
 Across the top, for each side: the context used now (tokens, % of `--ctx`, a bar), the messages (typed, in the
 context, on the road), the tokens processed (the side calls included) and the seconds. Both sides take turns on
@@ -105,6 +115,7 @@ It is saved as `<dir>/summary.json`.
 | Ctrl+T | show exactly what the model gets, for each side |
 | Ctrl+O | merging on or off from the next send (merging side) |
 | Ctrl+S | the summary |
+| Ctrl+X | stop: the answer being written is dropped, and nothing in the chat changes |
 | Ctrl+Q | quit, with the summary |
 
 In the road box, Enter on a merge shows the turns it took out.

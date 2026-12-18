@@ -17,14 +17,21 @@ class FakeBackend:
         self.replies = list(replies)
         self.calls: list[dict] = []
 
-    def chat(self, messages, json_schema=None, options=None):
-        self.calls.append({"messages": copy.deepcopy(messages), "json_schema": json_schema, "options": options})
+    def chat(self, messages, json_schema=None, options=None, stream=None):
+        self.calls.append({"messages": copy.deepcopy(messages), "json_schema": json_schema, "options": options,
+                           "streamed": stream is not None})
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
         if isinstance(reply, dict):
-            return Reply(json.dumps(reply))
-        return reply if isinstance(reply, Reply) else Reply(reply)
+            reply = Reply(json.dumps(reply))
+        reply = reply if isinstance(reply, Reply) else Reply(reply)
+        if stream:                                    # streamed in two pieces each, thinking first
+            for kind, text in (("thinking", reply.thinking), ("answer", reply.text)):
+                for piece in (text[:len(text) // 2], text[len(text) // 2:]):
+                    if piece:
+                        stream(kind, piece)
+        return reply
 
 
 def verdict(request: str, said: str = "refine") -> dict:
